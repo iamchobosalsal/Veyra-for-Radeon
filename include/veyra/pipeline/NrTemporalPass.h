@@ -16,7 +16,7 @@ class NrTemporalPass {
 public:
     bool initialize(ID3D12Device*,ID3D12Resource* base,ID3D12Resource* motion,ID3D12Resource* output,
                     engine::NrAntiFlicker tier=engine::NrAntiFlicker::Flow,
-                    float responseMs=80.f,bool preserveExactIdentity=false);
+                    float responseMs=80.f,bool preserveExactIdentity=false,bool sourceAdaptiveHistory=false);
     ID3D12Resource* raw()const{return raw_.Get();}
     void run(ID3D12GraphicsCommandList*,StateTracker&,bool reset,bool haveMotion,double frameMs,
              float total,const engine::ProtectionSettings& protection,
@@ -37,6 +37,9 @@ private:
     engine::NrAntiFlicker tier_=engine::NrAntiFlicker::Flow;
     float responseMs_=80.f;
     bool preserveExactIdentity_=false;
+    // AMD implicit history: reject each reprojected tap by its own source guide.
+    // This does not alter saved anti-flicker tiers or their legacy output.
+    bool sourceAdaptiveHistory_=false;
     bool valid_=false;
 };
 }

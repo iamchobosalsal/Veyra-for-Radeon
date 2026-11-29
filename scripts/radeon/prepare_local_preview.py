@@ -14,6 +14,7 @@ import tempfile
 import zipfile
 
 import package_release as release
+from shader_compiler_check import validate_shader_compiler
 
 PROVIDER_SHA256 = "94907a7c34928970608dbf4f9b7b38b13c474864a466ac2d1ffbaac6adccf6c4"
 ROOT_DLLS = {
@@ -36,7 +37,7 @@ def tree_files(folder):
             yield path
 
 
-def build_plan(donor, source, build):
+def build_plan(donor, source, build, shader_compiler=None):
     """Explicit categories only: never recursively copy the donor root/runtime."""
     plan = {}
 
@@ -57,7 +58,7 @@ def build_plan(donor, source, build):
                 add(path, (Path(target) / relative).as_posix())
 
     for name in sorted(ROOT_DLLS):
-        add(donor / name, name)
+        add(shader_compiler if name.lower() == "d3dcompiler_47.dll" and shader_compiler else donor / name, name)
     qt_dlls = sorted(donor.glob("Qt6*.dll"))
     if not qt_dlls:
         raise ValueError("donor Qt runtime is missing")
@@ -112,13 +113,14 @@ def require_new_disjoint(paths, inputs):
                 raise ValueError("outputs and source inputs must be separate, non-nested directories")
 
 
-def prepare(donor, source, build, stage, output, preview, version, local_assets=False):
+def prepare(donor, source, build, stage, output, preview, version, local_assets=False, shader_compiler=None):
     version = release.canonical_version(version)
     require_new_disjoint([stage, output, preview], [donor, source, build])
     trust = release.trust_policy(json.loads((build / "portable-update-trust.json").read_bytes()), True)
     if trust.get("installEnabled") is not False or trust.get("repository") or trust.get("publicKey"):
         raise ValueError("this private preview must have an unconfigured, disabled updater")
-    plan = build_plan(donor, source, build)
+    plan = build_plan(donor, source, build, shader_compiler)
+    compiler_receipt = validate_shader_compiler(plan["D3Dcompiler_47.dll"])
     built = {"Veyra.exe": build / "veyra_portable_launcher.exe", release.WORKER: build / release.WORKER}
     build_identities = {name: {"sha256": release.digest(path), "size": path.stat().st_size}
                         for name, path in built.items()}
@@ -134,6 +136,7 @@ def prepare(donor, source, build, stage, output, preview, version, local_assets=
             "radeonRedistributionReviewed": False,
             "purpose": "Private local review only; public redistribution has not been reviewed.",
             "buildArtifacts": build_identities,
+            "shaderCompilerAdmission": compiler_receipt,
             "radeonSourceBuiltProviderSha256": PROVIDER_SHA256,
             "files": [{"path": name, "size": (scratch / name).stat().st_size,
                        "sha256": release.digest(scratch / name),
@@ -192,16 +195,20 @@ def main():
     parser.add_argument("--version", default="1.0.0")
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--with-local-nr-assets", action="store_true")
+    parser.add_argument("--shader-compiler", type=Path,
+                        help="Current Windows SDK x64 Redist/D3D/d3dcompiler_47.dll; must compile cs_5_1")
     args = parser.parse_args()
     if not args.prepare:
         require_new_disjoint([args.stage, args.output, args.preview], [args.donor, args.source, args.build])
-        plan = build_plan(args.donor, args.source, args.build)
+        plan = build_plan(args.donor, args.source, args.build, args.shader_compiler)
+        compiler_receipt = validate_shader_compiler(plan["D3Dcompiler_47.dll"])
         print(json.dumps({"plannedStageFiles": len(plan), "plannedBytes": sum(p.stat().st_size for p in plan.values()),
                           "preview": str(args.preview), "writesPerformed": False,
+                          "shaderCompilerAdmission": compiler_receipt,
                           "localAssetsSeparateFromZip": args.with_local_nr_assets}, indent=2))
         return
     print(json.dumps(prepare(args.donor, args.source, args.build, args.stage, args.output, args.preview,
-                             args.version, args.with_local_nr_assets), indent=2))
+                             args.version, args.with_local_nr_assets, args.shader_compiler), indent=2))
 
 
 if __name__ == "__main__":

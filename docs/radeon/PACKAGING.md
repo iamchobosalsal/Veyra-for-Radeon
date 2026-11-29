@@ -1,6 +1,6 @@
 # Radeon release preparation
 
-Current target: `v1.0.0`, numeric package version `1.0.0`, based on Radeon fork commit `a4ccd7ac98c7aad89da6437fd513da19eccbc2d8`. This manual prerelease includes both the open FSR 3 implementation and RIFE 2X. They are alternative selectable FG backends, not stacked generators. NR weights and FSR 4 ML components remain excluded.
+Current target: `v1.0.1`, numeric package version `1.0.1`. This manual prerelease carries the validated two-layer NR stability and HDR changes. It includes both the open FSR 3 implementation and RIFE 2X as alternative selectable FG backends. Small and Original NR models and shared assets are included through the pinned upstream-archive manifest described in [NR_BUNDLE_PROVENANCE.md](NR_BUNDLE_PROVENANCE.md). FSR 4 ML components remain excluded.
 
 The helper does not publish, generate signing keys, modify an installation, or establish redistribution rights. Its checks prevent accidentally signing a donor package, upstream update, or personal runtime directory.
 
@@ -16,6 +16,18 @@ This is the current manual-prerelease trust configuration. A future signed updat
 
 The build directory must contain `veyra_qml_ui.exe`, `veyra_portable_launcher.exe`, and `veyra_update_worker.exe` from the reviewed Radeon build.
 
+The AMD NR codec requires a `D3Dcompiler_47.dll` that can compile Shader Model
+5.1 on first use. A Windows 8.1 compiler copied from a Qt donor loads but rejects
+`cs_5_1`; an existing shader cache can conceal this packaging error. For private
+preview preparation, pass `--shader-compiler` with the current Windows SDK's
+`Redist/D3D/x64/d3dcompiler_47.dll`. The preparation command performs a cold CPU
+compile and records the selected library hash before accepting the package.
+Keep the model's shader cache empty for the first actual GPU integration check.
+The 1.0.1 package uses the same Microsoft-signed SDK compiler validated locally;
+retain [its redistribution notice](../../licenses/MICROSOFT-D3DCOMPILER-REDISTRIBUTION.md)
+and record its exact hash in the distribution audit. Do not copy a system driver
+or an older Qt-donor compiler in its place.
+
 ## Audited stage
 
 Supply `stage/package-manifest.json` with:
@@ -29,7 +41,17 @@ Supply `stage/package-manifest.json` with:
 
 Required inventoried files include the player, Qt6Core, qwindows, Main.qml, LICENSE and THIRD_PARTY_NOTICES. The helper adds the worker, launcher, state, trust metadata and start instructions. Do not put the worker or `package-manifest.json` in `files`.
 
-Private profiles/logs, the installed root runtime_local directory, startup music, private NR assets, NVIDIA runtime folders, bootstrap proxies, driver DLLs and keys are excluded by policy. The version-local `runtime_local/amd/fidelityfx` exception is limited to the declared FidelityFX implementation. This release uses the single source-built `amd_fidelityfx_dx12.dll` and excludes all three SDK 2.3.0 signed DLLs. The legacy full implementation requires its complete signed trio, while Core must omit all four possible FSR runtime files. Mixing implementations or including a partial signed trio is rejected. Keep locally supplied NR assets under the installed root's `runtime_local/radeon/nr-assets`; do not include them in an update ZIP.
+Private profiles/logs, the installed root runtime_local directory, startup music, unlisted NR assets, NVIDIA runtime folders, bootstrap proxies, driver DLLs and keys are excluded by policy. The version-local `runtime_local/amd/fidelityfx` exception is limited to the declared FidelityFX implementation. This release uses the single source-built `amd_fidelityfx_dx12.dll` and excludes all three SDK 2.3.0 signed DLLs. The legacy full implementation requires its complete signed trio, while Core must omit all four possible FSR runtime files. Mixing implementations or including a partial signed trio is rejected.
+
+Bundled NR assets are a separate exact-manifest exception under
+`runtime/amd-nr/assets/` in the versioned stage. Declare
+`optionalComponents.nrModels.bundled: true`, the pinned official source archive,
+and all 640 file identities. Each audited model row must retain its byte-match
+provenance or the documented `DLSS5_STYLE=0` derivation. Do not treat the model
+weights as MIT/GPL code. Never recursively copy a private model directory: logs,
+shader caches and external references are not part of this exception.
+Locally selected external assets and user settings remain outside the versioned
+payload and are preserved when installing a new version manually.
 
 ## Public manual Open FSR prerelease
 
@@ -67,16 +89,16 @@ Include the exact SDK corresponding source archive, its five-file patch and
 build recipe described in [BUILD_PUBLIC.md](BUILD_PUBLIC.md), plus the matching
 Veyra source and other required dependency sources. The RIFE implementation,
 MIT model and source-built provider remain included with their existing audit
-records. Preserve all notices; do not include personal NR models or settings.
+records. Preserve all notices and the declared upstream NR assets; do not include personal settings or additional unlisted models.
 `ColorApply` remains unchanged from the prior Radeon source baseline.
 
 ```powershell
-python scripts/radeon/package_release.py wrap --stage STAGE_FULL --build MATCHED_BUILD --version 1.0.0 --source SOURCE.zip --output OUTPUT --manual-prerelease
-python scripts/radeon/package_release.py inspect --bundle OUTPUT/Veyra-Radeon-1.0.0-AMD-win64-portable.zip --version 1.0.0 --source SOURCE.zip --manual-prerelease
+python scripts/radeon/package_release.py wrap --stage STAGE_FULL --build MATCHED_BUILD --version 1.0.1 --source SOURCE.zip --output OUTPUT --manual-prerelease
+python scripts/radeon/package_release.py inspect --bundle OUTPUT/Veyra-Radeon-1.0.1-AMD-win64-portable.zip --version 1.0.1 --source SOURCE.zip --manual-prerelease
 ```
 
-Publish as the GitHub **pre-release** `v1.0.0`. Install separately
-from the old Core preview; numeric layout is `versions/1.0.0/`. The `v1.0.0` tag does not enable the stable updater. Packaging tests and real GPU validation are
+Publish as the GitHub **pre-release** `v1.0.1`. Install separately
+from the old Core preview; numeric layout is `versions/1.0.1/`. The `v1.0.1` tag does not enable the stable updater. Packaging tests and real GPU validation are
 separate requirements; no successful integration-test result is implied by this
 document or by the completed SDK library build.
 
@@ -108,4 +130,14 @@ No files are uploaded. For the signed full-release path, the maintainer reviews 
 
 ## NR first-run validation
 
-The public ZIP contains the NR hosts, not private weights. The bridge validates the selected mode and shared inference resources asynchronously. The folder chooser stores an absolute UTF-8 reference at the installed root `runtime_local/radeon/nr-assets-path.txt`; do not distribute that file. Missing or stale references must not be reported as ready. Metadata validation is not proof of successful inference: the release gate also exercises the real graph and first frame. See `RELEASE_1.0.0_VALIDATION.md`.
+The public ZIP contains NR hosts plus the declared Small/Original assets. Test
+the exact extracted ZIP with no saved external model reference and no shader
+cache. It must discover the version-local bundle and process real frames without
+importing a development model directory. The bridge validates the selected mode
+and shared inference resources asynchronously. The optional folder chooser
+stores an absolute UTF-8 reference at the installed root
+`runtime_local/radeon/nr-assets-path.txt`; do not distribute that personal file.
+Missing or stale references must not be reported as ready. Metadata validation
+is not proof of successful inference: the release gate also exercises the real
+graph and first frame. Historical standalone checks are recorded in
+`RELEASE_1.0.0_VALIDATION.md`; retain separate evidence for each new release.

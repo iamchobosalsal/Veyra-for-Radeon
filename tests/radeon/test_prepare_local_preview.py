@@ -12,7 +12,7 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 spec = importlib.util.spec_from_file_location("prepare_preview", SCRIPTS / "prepare_local_preview.py")
 preview = importlib.util.module_from_spec(spec)
-with patch.dict(sys.modules, {"package_release": release}):
+with patch.dict(sys.modules, {"package_release": release}), patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     spec.loader.exec_module(preview)
 
 

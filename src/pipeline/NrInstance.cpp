@@ -49,6 +49,7 @@ void NrInstance::close() {
     temporal_.close();
     stackTemporal_.close();
     stackStabilised = false;
+    stackSourceAnchored = false;
     // Both owned and borrowed inputs are ComPtrs. Release this reference in
     // either case; the graph retains its own reference to a borrowed input.
     input_.Reset();

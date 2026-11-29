@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Analytic contracts on the real shader; waits/readbacks are diagnostic only.
 #include "FgProbeSupport.h"
+#include <limits>
 int main(int argc,char** argv){try{
     require(argc==2||argc==3,"usage: test NrStackRefine.dxil [benchmark]");
     const bool benchmark=argc==3;
@@ -21,14 +22,15 @@ int main(int argc,char** argv){try{
             std::copy(rgb.begin(),rgb.end(),p);p[3]=.375f;
         }return data;
     };
-    auto run=[&](const auto& a,const auto& b){
+    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false){
         uploadInput.write(a.data());uploadNeural.write(b.data());host.begin();
         states.transition(host.list.Get(),input.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadInput.copy(host.list.Get(),input.Get(),true);
         states.transition(host.list.Get(),neural.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadNeural.copy(host.list.Get(),neural.Get(),true);
         states.transition(host.list.Get(),input.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         states.transition(host.list.Get(),neural.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        const float unused[8]={};pass.bind(host.list.Get(),unused,gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
+        std::array<float,8> policy{};const uint32_t preserve=preserveReconstruction?1u:0u;memcpy(policy.data(),&preserve,sizeof(preserve));
+        pass.bind(host.list.Get(),policy.data(),gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
         host.list->Dispatch((w+15)/16,(h+15)/16,1);states.uavBarrier(host.list.Get(),output.Get());
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);read.copy(host.list.Get(),output.Get(),false);host.complete();
         const auto bytes=read.read();std::vector<float> result(w*h*4);memcpy(result.data(),bytes.data(),bytes.size());
@@ -64,6 +66,35 @@ int main(int argc,char** argv){try{
     std::cout<<"PASS new model lighting/color retained (not first-layer bypass)\n";
     const auto noise=image([](unsigned x,unsigned y){float v=.6f+((x+y)%2?.1f:-.1f);return std::array{v*v,v*v,v*v};});
     const auto detail=image([](unsigned x,unsigned y){float v=.4f+((x+y)%2?.025f:-.025f);return std::array{v*v,v*v,v*v};});
+    // A second learned pass is allowed to remove fine grain from skin while
+    // changing the broad lighting. The old spatial guard preserved the input
+    // grain here, rejecting the model's denoising merely for being smoother.
+    const auto cleaned=image([](unsigned,unsigned){return std::array{.36f,.25f,.16f};});
+    const auto cleanedResult=run(detail,cleaned,true);
+    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+        const auto* p=cleanedResult.data()+(y*w+x)*4;
+        require(std::abs(p[0]-.36f)<1e-6f&&std::abs(p[1]-.25f)<1e-6f&&std::abs(p[2]-.16f)<1e-6f,
+                "two-layer reconstruction vetoed learned denoising or lighting");
+    }
+    require(run(identity,identity,true)==identity,"reconstruction policy changed identity, signed HDR or landmarks");
+    std::cout<<"PASS two-layer learned denoising and relighting survive, including partial groups\n";
+    // The same policy must retain useful new cloth/surface contrast, not just
+    // denoise. A broad model tone change and a 40% aligned detail gain must both
+    // survive; temporal filtering later decides whether a change is stable.
+    const auto richer=image([](unsigned x,unsigned){float v=.6f+.035f*std::sin(x*6.28318530718f/16);return std::array{v*v,v*v,v*v};});
+    const auto originalSurface=image([](unsigned x,unsigned){float v=.4f+.025f*std::sin(x*6.28318530718f/16);return std::array{v*v,v*v,v*v};});
+    const auto richerResult=run(originalSurface,richer,true);
+    double requestedEnergy=0,publishedEnergy=0;
+    for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
+        const double wave=std::sin(x*6.28318530718/16);
+        requestedEnergy+=.035*wave*wave;
+        publishedEnergy+=(std::sqrt(richerResult[(y*w+x)*4])-.6)*wave;
+    }
+    require(publishedEnergy/requestedEnergy>.99&&publishedEnergy/requestedEnergy<1.01,"two-layer surface reconstruction gain was constrained");
+    auto corrupt=cleaned;corrupt[(7*w+5)*4]=std::numeric_limits<float>::quiet_NaN();
+    const auto guarded=run(detail,corrupt,true);
+    for(unsigned c=0;c<4;++c)require(guarded[(7*w+5)*4+c]==detail[(7*w+5)*4+c],"invalid neural sample was not replaced by source");
+    std::cout<<"PASS two-layer surface detail retained and invalid neural samples contained\n";
     // Fourfold contrast is an adversarial reconstruction, unlike the modest
     // aligned enhancement below. Bound it instead of requiring all new detail
     // to be removed: retain >=80% of existing contrast and reject >=5/6 of

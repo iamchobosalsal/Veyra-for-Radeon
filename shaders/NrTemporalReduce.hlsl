@@ -9,6 +9,8 @@
 // 2x2 block of the exact post-chain difference into one signed observation plus
 // one guide value, so the temporal filter can work on a signal that is already
 // narrow-band; the carrier keeps this frame's high frequency untouched.
+#include "NrTemporalGuide.hlsli"
+#include "NrProtection.hlsli"
 Texture2D<float4> Input : register(t0);   // NR base (the image NR consumed)
 Texture2D<float4> Base : register(t1);    // alias of Input in this graph
 Texture2D<float4> Raw : register(t2);     // NR result
@@ -17,8 +19,11 @@ RWTexture2D<float4> Guide : register(u1);
 cbuffer Settings : register(b0) {
     uint2 Size;        // full extent
     uint2 LowSize;     // half extent (ceil)
-    uint Hdr;
-    uint Protected;
+    uint Hdr;         // retained constant slot; guide encoding is shared for SDR/HDR
+    float ProtectionEnabled;
+    float Feather;
+    float ProtectionPad;
+    float4 Regions[4];
 };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -31,20 +36,21 @@ void main(uint3 id : SV_DispatchThreadID) {
             const uint2 p = id.xy * 2 + uint2(x, y);
             // Odd dimensions keep their last sample rather than dropping it.
             if (any(p >= Size)) continue;
+            if (NrProtection(float2(p)+.5,Size,ProtectionEnabled,Feather,Regions)>0) { valid=false;continue; }
             const float4 i = Input.Load(int3(p, 0));
             const float4 b = Base.Load(int3(p, 0));
             const float4 o = Raw.Load(int3(p, 0));
             if (!all(isfinite(i)) || !all(isfinite(b)) || !all(isfinite(o))) { valid = false; continue; }
             residual += o.rgb - b.rgb;
-            // The guide is the bounded signed mapping, so a low-frequency guide
-            // comparison means the same thing in shadows as in highlights.
-            guide += Hdr ? i.rgb / (1 + abs(i.rgb)) : i.rgb;
+            // Reconstruct compares this with the main pass's Guide(Base).
+            // A linear or differently tone-mapped guide rejects valid support.
+            guide += NrTemporalGuide(i.rgb);
             count += 1;
         }
     }
     // A protected pixel must not publish an observation at all; a partial block
     // would otherwise smuggle the protected value into the temporal filter.
-    if (!valid || count == 0 || Protected) { Residual[id.xy] = 0; Guide[id.xy] = 0; return; }
+    if (!valid || count == 0) { Residual[id.xy] = 0; Guide[id.xy] = 0; return; }
     Residual[id.xy] = float4(clamp(residual / count, -65504, 65504), 1);
     Guide[id.xy] = float4(guide / count, 1);
 }

@@ -2383,12 +2383,21 @@ bool EnhanceGraph::createViews()
         const bool refine=lmxxfNr_&&layerIndex>0;
         stagedSrv(refine?layer->residual():layer->finalRgba(),DXGI_FORMAT_R16G16B16A16_FLOAT,residualPass_,3*k+2);
         layer->stackStabilised=refine&&!desc_.stillImage&&!layer->temporalEnabled;
+        auto* first=nrInstances_.front().get();
+        layer->stackSourceAnchored=layer->stackStabilised&&layerIndex==1&&nrInstances_.size()==2&&
+            !desc_.hdrWorking()&&!desc_.splitNrAcrossSr()&&interNrPasses_[layerIndex].empty()&&
+            desc_.interNrProtectionTarget()!=layerIndex&&!layer->protection.enabled&&!first->protection.enabled&&
+            !first->temporalEnabled&&first->width()==layer->width()&&first->height()==layer->height()&&
+            first->fullWidth()==layer->fullWidth()&&first->fullHeight()==layer->fullHeight();
         if(layer->stackStabilised){
-            // Only later AMD layers accumulate a short NR-extent residual.
-            // The first layer and the optional full-extent temporal path
-            // retain their original resources and behavior.
-            if(!layer->stackTemporal().initialize(context_.device(),layer->input(),flowTex_.Get(),
-                layer->residual(),engine::NrAntiFlicker::Flow,40.f,true))return false;
+            // Layer 2's input already contains layer 1's frame-to-frame model
+            // changes. Using it as the guide mistakes model flicker for source
+            // motion and rejects history. Anchor the combined model correction
+            // to the unprocessed first input when geometry and stage match.
+            auto* anchor=layer->stackSourceAnchored?first->input():layer->input();
+            if(!layer->stackTemporal().initialize(context_.device(),anchor,flowTex_.Get(),
+                layer->residual(),engine::NrAntiFlicker::Flow,layer->stackSourceAnchored?80.f:40.f,
+                true,layer->stackSourceAnchored))return false;
         }else layer->stackTemporal().close();
         if(refine){
             stagedSrv(layer->input(),DXGI_FORMAT_R16G16B16A16_FLOAT,nrStackRefinePass_,3*k);
@@ -3998,26 +4007,28 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 }
                 tracker_.transition(list,layer->finalRgba(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 if(layerIndex>0){
-                    // Reuse this layer's private NR-extent scratch. Inference
-                    // still ran at the requested strength; constrain only the
-                    // repeated structure changes before the 4K residual lift.
+                    // The source-anchored two-layer path keeps the learned
+                    // reconstruction. Other layouts retain their spatial guard.
                     auto* refined=layer->stackStabilised?layer->stackTemporal().raw():layer->residual();
                     tracker_.transition(list,refined,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    const float unused[8]={};
-                    nrStackRefinePass_.bind(list,unused,gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)).ptr,
+                    const float policy[8]={std::bit_cast<float>(unsigned(layer->stackSourceAnchored))};
+                    nrStackRefinePass_.bind(list,policy,gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)).ptr,
                         gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)+2).ptr);
                     list->Dispatch((nrW+15)/16,(nrH+15)/16,1);
                     tracker_.uavBarrier(list,refined);
                     tracker_.transition(list,refined,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                     if(layer->stackStabilised){
-                        // Stabilise only the second/later model residual, then
-                        // add this frame's input back before the 4K residual lift.
+                        // The anchored path stabilises the combined stack's
+                        // correction; its source image remains the current frame.
                         // Missing flow seeds current history but never reuses it.
                         const bool identityStrength=layer->model.intensity<=0.f||layer->residualSettings.total==0.f;
-                        layer->stackTemporal().run(list,tracker_,layerReset||identityStrength,haveFlow,
+                        // This history owns one-step motion, unlike the reuse
+                        // pass's composed motion. Never reproject an older
+                        // inference with only the immediately preceding flow.
+                        layer->stackTemporal().run(list,tracker_,layerReset||identityStrength||nrAfterReuse,haveFlow,
                             ptsMs-prevPtsMs_,1.f,{}, {},desc_.hdrWorking());
                     }
-                    if(reset||!layer->historyValid)veyra::log::info("amd-nr",std::format("layer={} stack fine-detail constraint active; full inference retained; residualTemporalMs={}",layerIndex+1,layer->stackStabilised?40:0));
+                    if(reset||!layer->historyValid)veyra::log::info("amd-nr",std::format("layer={} stack reconstruction={} historyAnchor={} residualTemporalMs={}",layerIndex+1,layer->stackSourceAnchored?"preserved":"spatial-guard",layer->stackSourceAnchored?"first-source":"layer-input",layer->stackStabilised?(layer->stackSourceAnchored?80:40):0));
                 }
                 if(reset||!layer->historyValid)
                     veyra::log::info("amd-nr",std::format("layer={} linear output recorded; shared residual/temporal composite enabled input={}x{} target={}x{}",layerIndex+1,nrW,nrH,sourceW,sourceH));
@@ -4580,6 +4591,10 @@ bool EnhanceGraph::applySettings(const engine::EnhancementSettings& s){
                 engine::nrModelSelection(desc_.nrRuntime,nrInstances_[i]->model))return false;
             const bool temporal=i<nextNr.nrLayersTemporal.size()?nextNr.nrLayersTemporal[i]:nextNr.nrTemporal;
             if(temporal!=nrInstances_[i]->temporalEnabled)return false;
+            // Enabling protection can change the clean-source anchor selected
+            // in createViews. Rebuild before publishing any live parameters.
+            const auto& protection=i<nextNr.nrLayersProtection.size()?nextNr.nrLayersProtection[i]:s.protection;
+            if(lmxxfNr_&&nrInstances_.size()==2&&protection.enabled!=nrInstances_[i]->protection.enabled)return false;
             const auto tier=i<nextNr.nrLayersAntiFlicker.size()?nextNr.nrLayersAntiFlicker[i]:nextNr.nrAntiFlicker;
             const auto previousTier=i<desc_.nrLayersAntiFlicker.size()?desc_.nrLayersAntiFlicker[i]:desc_.nrAntiFlicker;
             if(temporal&&tier!=previousTier)return false;

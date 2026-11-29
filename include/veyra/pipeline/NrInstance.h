@@ -94,6 +94,9 @@ public:
     // full-resolution lift. This is separate from the optional full-extent
     // temporal pass above, and is disabled when that pass is requested.
     bool stackStabilised = false;
+    // A contiguous two-layer SDR stack can anchor the combined correction to
+    // the first layer's untouched input, rather than to its flickering result.
+    bool stackSourceAnchored = false;
     bool enabled = true;
     std::unique_ptr<AmdNrBackend> amd;
     // Bumped when an upstream layer's settings or output change. A layer whose

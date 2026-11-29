@@ -8,6 +8,7 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <functional>
 #include <d3d12sdklayers.h>
 
 int main() {
@@ -33,13 +34,25 @@ int main() {
     if(FAILED(ctx.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&readback))))return 2;
     StateTracker states;
     bool patterned=false;
+    bool spatialGuide=false;
+    float rawChecker=0.f;
+    float protectedRawOffset=0.f;
     std::array<float,3> rawOffset{};
+    std::function<float(ID3D12Resource*,unsigned,unsigned,unsigned,float)> sampleOverride;
     auto fill=[&](ID3D12Resource* texture,float value,bool flow=false){
         void* data=nullptr;if(FAILED(upload->Map(0,nullptr,&data)))return false;
         auto* pixels=static_cast<HALF*>(data);
-        for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x)for(unsigned c=0;c<(flow?2u:4u);++c)
-            pixels[y*pitch/2+x*(flow?2:4)+c]=XMConvertFloatToHalf(c==3?1.f:value+
-                (texture==pass.raw()?rawOffset[c]:0.f)+(patterned&&!flow?float((x*13+y*7+c*3)%19)*.013f:0.f));
+        for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x)for(unsigned c=0;c<(flow?2u:4u);++c){
+            if(c==3){pixels[y*pitch/2+x*4+c]=XMConvertFloatToHalf(1.f);continue;}
+            float sample=value+(texture==pass.raw()?rawOffset[c]:0.f)+
+                (patterned&&!flow?float((x*13+y*7+c*3)%19)*.013f:0.f);
+            if(spatialGuide&&!flow)sample+=float(x)*.003f+float(y)*.002f+float(c)*.001f;
+            if(texture==pass.raw()&&rawChecker!=0.f)sample+=((x+y)%2?-rawChecker:rawChecker);
+            // The protected rectangle below contains these pixel centres.
+            if(texture==pass.raw()&&x>=5&&x<=11&&y>=4&&y<=8)sample+=protectedRawOffset;
+            if(sampleOverride)sample=sampleOverride(texture,x,y,c,sample);
+            pixels[y*pitch/2+x*(flow?2:4)+c]=XMConvertFloatToHalf(sample);
+        }
         upload->Unmap(0,nullptr);
         unsigned slot;auto* list=ring.acquireNext(slot,status);if(!list)return false;
         states.transition(list,texture,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -52,6 +65,7 @@ int main() {
     engine::NrCorrectionSettings correction;
     float outputMinimum=0.f;
     float outputChroma=0.f;
+    std::array<float,width*height> outputRed{};
     auto run=[&](float raw,bool reset,double ms=16.6667,bool haveMotion=true,float total=1.f){
         if(!fill(pass.raw(),raw))return std::numeric_limits<float>::quiet_NaN();
         unsigned slot;auto* list=ring.acquireNext(slot,status);
@@ -68,6 +82,7 @@ int main() {
         for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width*4;++x){
             fingerprint^=static_cast<HALF*>(data)[y*pitch/2+x];fingerprint*=1099511628211ull;
             if(x%4!=3)outputMinimum=std::min(outputMinimum,XMConvertHalfToFloat(static_cast<HALF*>(data)[y*pitch/2+x]));
+            if(x%4==0)outputRed[y*width+x/4]=XMConvertHalfToFloat(static_cast<HALF*>(data)[y*pitch/2+x]);
         }
         std::cout<<"frame fingerprint="<<fingerprint<<std::endl;
         D3D12_RANGE empty{0,0};readback->Unmap(0,&empty);return result;
@@ -256,14 +271,152 @@ int main() {
     check("stack current base moves immediately",run(.83f,false,33.3333)==XMConvertHalfToFloat(XMConvertFloatToHalf(.83f)));
     check("stack missing flow bypasses",run(.77f,false,33.3333,false)==XMConvertHalfToFloat(XMConvertFloatToHalf(.77f)));
     check("stack reset publishes raw",run(.85f,true,33.3333)==XMConvertHalfToFloat(XMConvertFloatToHalf(.85f)));
+    // The AMD-only source-adaptive policy must preserve supported neural detail,
+    // attenuate unstable residuals, and reject fractional history from a second
+    // surface. These tests do not change the public Flow route's contract.
+    ring.drainQueue();pass.close();
+    check("adaptive motion history init",pass.initialize(ctx.device(),base.Get(),motion.Get(),output.Get(),engine::NrAntiFlicker::Flow,80.f,true,true));
+    fill(base.Get(),.5f);fill(motion.Get(),0,true);
+    float adaptiveLo=1,adaptiveHi=0;
+    for(unsigned i=0;i<40;++i){
+        const float value=run(i%2?.53f:.47f,i==0,33.3333);
+        if(i>12){adaptiveLo=std::min(adaptiveLo,value);adaptiveHi=std::max(adaptiveHi,value);}
+    }
+    std::cout<<"adaptive luma rawRange=0.06 filteredRange="<<adaptiveHi-adaptiveLo<<std::endl;
+    check("adaptive stable source suppresses neural alternation",adaptiveHi-adaptiveLo<.025f);
+    // A constant nonzero neural detail pattern is not spatially blurred.
+    rawChecker=1.f/32;run(.5625f,true,33.3333);run(.5625f,false,33.3333);
+    bool detailExact=true;
+    for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x)
+        detailExact&=outputRed[y*width+x]==.5625f+((x+y)%2?-rawChecker:rawChecker);
+    check("adaptive persistent fine detail preserved exactly",detailExact);
+    rawChecker=0;
+    // At a source boundary a valid centre can accumulate even when a neighbour
+    // reprojects outside the image. No other surface contributes a history tap.
+    fill(motion.Get(),0,true);run(.53f,true,33.3333);
+    sampleOverride=[&](ID3D12Resource* texture,unsigned,unsigned,unsigned c,float value){
+        return texture==motion.Get()?(c==0?-1.f:0.f):value;
+    };
+    fill(motion.Get(),0,true);run(.47f,false,33.3333);
+    check("adaptive supported border does not flicker from invalid neighbour",outputRed[6*width+1]>.47f&&outputRed[6*width+1]<.53f);
+    check("adaptive out-of-image centre publishes current",outputRed[6*width]==XMConvertHalfToFloat(XMConvertFloatToHalf(.47f)));
+    sampleOverride={};
+    const auto fractionalEdge=[&](bool adaptive){
+        ring.drainQueue();pass.close();
+        if(!pass.initialize(ctx.device(),base.Get(),motion.Get(),output.Get(),engine::NrAntiFlicker::Flow,80.f,true,adaptive))return std::numeric_limits<float>::quiet_NaN();
+        float shift=0;
+        sampleOverride=[&](ID3D12Resource* texture,unsigned x,unsigned,unsigned c,float){
+            if(texture==motion.Get())return c==0?shift:0.f;
+            const float coordinate=float(x)+shift;
+            const auto surface=[](int at){return at<=8?.25f:.5f;};
+            const int left=int(std::floor(coordinate));const float fraction=coordinate-left;
+            const float source=surface(left)+(surface(left+1)-surface(left))*fraction;
+            if(texture==base.Get())return source;
+            if(shift>0&&x==8)return source+.0625f;
+            return source+(x<=8?.0625f:-.125f);
+        };
+        fill(base.Get(),0);fill(motion.Get(),0,true);run(0,true,33.3333);
+        shift=.5f;fill(base.Get(),0);fill(motion.Get(),0,true);
+        const float value=run(0,false,33.3333);sampleOverride={};return value;
+    };
+    const float mixedLegacy=fractionalEdge(false),mixedAdaptive=fractionalEdge(true);
+    std::cout<<"fractional surface edge legacy="<<mixedLegacy<<" adaptive="<<mixedAdaptive<<" current=0.4375"<<std::endl;
+    check("fractional fixture exercises legacy mixed-surface history",std::abs(mixedLegacy-.4375f)>.005f);
+    check("adaptive fractional edge excludes other-surface relighting",mixedAdaptive==.4375f);
+    // A newly visible surface with a different guide has no valid history.
+    fill(base.Get(),.5f);fill(motion.Get(),0,true);run(.5625f,true,33.3333);
+    fill(base.Get(),.125f);
+    check("adaptive revealed surface publishes current immediately",run(.1875f,false,33.3333)==.1875f);
+    fill(base.Get(),.5f);
+    check("adaptive exact identity clears history",run(.5f,false,33.3333)==.5f);
+    check("adaptive missing motion publishes current",run(.5625f,false,33.3333,false)==.5625f);
+    // Route 4 must actually accumulate its reduced observation. Its LowSize
+    // constants used to be integer bit patterns read as float2, and the reduce
+    // guide used a different colour space: both silently bypassed history.
+    // Odd extents also exercise the last partial 2x2 reduction blocks.
+    ring.drainQueue();pass.close();correction={};protection={};rawOffset={};patterned=false;
+    const bool lowInit=pass.initialize(ctx.device(),base.Get(),motion.Get(),output.Get(),engine::NrAntiFlicker::LowFrequency);
+    check("low frequency init",lowInit);
+    if(!lowInit)return 1;
+    const auto rounded=[](float v){return XMConvertHalfToFloat(XMConvertFloatToHalf(v));};
+    fill(base.Get(),.5f);fill(motion.Get(),0,true);
+    check("low frequency reset publishes raw",run(.52f,true)==rounded(.52f));
+    const float lowAccumulated=run(.54f,false);
+    check("low frequency observation really accumulates",lowAccumulated>rounded(.52f)&&lowAccumulated<rounded(.54f));
+    check("low frequency missing flow bypasses",run(.56f,false,16.6667,false)==rounded(.56f));
+    check("low frequency explicit reset discards history",run(.58f,true)==rounded(.58f));
+    run(.52f,true);
+    check("low frequency zero total publishes current",run(.54f,false,16.6667,true,0)==rounded(.54f));
+    const float afterZero=run(.56f,false);
+    check("low frequency zero total still records observation",afterZero>rounded(.54f)&&afterZero<rounded(.56f));
+    protection.enabled=true;protection.regions[0]={.3f,.3f,.7f,.7f};protection.featherPixels=2;
+    // Very different protected residuals cannot enter a partially covered 2x2
+    // observation and then leak into its unprotected neighbour. Feathered
+    // pixels are excluded too; outside the region accumulation must continue.
+    protectedRawOffset=2;run(.52f,true);
+    protectedRawOffset=-2;
+    check("low frequency protected pixel bypasses",run(.54f,false)==rounded(.54f-2));
+    check("low frequency unprotected area still accumulates",outputRed[6*width+2]>rounded(.52f)&&outputRed[6*width+2]<rounded(.54f));
+    check("low frequency partial protected block keeps outside history",outputRed[6*width+3]>rounded(.52f)&&outputRed[6*width+3]<rounded(.54f));
+    bool noProtectionLeak=true;
+    for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+        if(x>=5&&x<=11&&y>=4&&y<=8)continue;
+        const float v=outputRed[y*width+x];
+        noProtectionLeak&=std::isfinite(v)&&v>=rounded(.52f)-.0005f&&v<=rounded(.54f)+.0005f;
+    }
+    check("low frequency protected residual cannot leak across boundary",noProtectionLeak);
+    protectedRawOffset=0;protection={};
+    check("low frequency protected history is excluded",run(.54f,false)==rounded(.54f));
+    correction.enabled=true;
+    run(.52f,true);
+    check("low frequency controlled identity clears history",run(.5f,false)==.5f);
+    check("low frequency after controlled identity is fresh",run(.54f,false)==rounded(.54f));
+    correction={};
+    // Reduced guides must use the same signed/perceptual mapping, including
+    // values outside SDR. A mismatched guide fails even with correct extents.
+    fill(base.Get(),-.5f);run(-.47f,true);
+    const float lowSigned=run(-.45f,false);
+    check("low frequency signed history accumulates",lowSigned>rounded(-.47f)&&lowSigned<rounded(-.45f));
+    fill(base.Get(),2.f);run(2.0625f,true);
+    const float lowHdr=run(2.125f,false);
+    check("low frequency HDR highlight history accumulates",lowHdr>2.0625f&&lowHdr<2.125f);
+    fill(base.Get(),1.f/512);run(1.f/256,true);
+    const float lowDark=run(3.f/512,false);
+    check("low frequency dark history accumulates",lowDark>1.f/256&&lowDark<3.f/512);
+    // Keep a spatially varying RGB guide and an alternating high-frequency
+    // neural residual. Only its uniform low-frequency change may be smoothed;
+    // the current fine pattern must survive rather than being averaged away.
+    spatialGuide=true;rawChecker=1.f/32;
+    fill(base.Get(),.25f);run(.27f,true);
+    // Reverse the detail pattern: full-band history would retain the old sign.
+    rawChecker=-rawChecker;run(.29f,false);
+    bool spatialAccumulation=true;
+    for(const auto point:{std::array<unsigned,2>{2,2},std::array<unsigned,2>{width-3,height-3}}){
+        const unsigned x=point[0],y=point[1];
+        const float offset=float(x)*.003f+float(y)*.002f+((x+y)%2?-rawChecker:rawChecker);
+        const float v=outputRed[y*width+x];
+        spatialAccumulation&=v>rounded(.27f+offset)&&v<rounded(.29f+offset);
+    }
+    check("low frequency nonuniform guide accumulates across image",spatialAccumulation);
+    const float fineDifference=outputRed[6*width+8]-outputRed[6*width+9];
+    check("low frequency preserves current high frequency",std::abs(fineDifference-(2*rawChecker-.003f))<.0015f);
+    check("low frequency odd extent stays finite",std::isfinite(outputRed.back()));
+    run(.31f,true);
+    bool resetPattern=true;
+    for(unsigned y=0;y<height;++y)for(unsigned x=0;x<width;++x){
+        const float expected=.31f+float(x)*.003f+float(y)*.002f+((x+y)%2?-rawChecker:rawChecker);
+        resetPattern&=std::abs(outputRed[y*width+x]-rounded(expected))<.0005f;
+    }
+    check("low frequency reset preserves complete odd-size pattern",resetPattern);
+    spatialGuide=false;rawChecker=0;
     ring.drainQueue();
     ComPtr<ID3D12InfoQueue> info;
-    if(FAILED(ctx.device()->QueryInterface(IID_PPV_ARGS(&info))))return 2;
+    if(FAILED(ctx.device()->QueryInterface(IID_PPV_ARGS(&info))))return ok?2:1;
     unsigned errors=0;
     for(UINT64 i=0;i<info->GetNumStoredMessages();++i){
-        SIZE_T size=0;if(FAILED(info->GetMessage(i,nullptr,&size)))return 2;
+        SIZE_T size=0;if(FAILED(info->GetMessage(i,nullptr,&size)))return ok?2:1;
         std::vector<uint8_t> bytes(size);auto* message=reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
-        if(FAILED(info->GetMessage(i,message,&size)))return 2;
+        if(FAILED(info->GetMessage(i,message,&size)))return ok?2:1;
         if(message->Severity<=D3D12_MESSAGE_SEVERITY_ERROR){++errors;std::cerr<<message->pDescription<<std::endl;}
     }
     check("debug layer clean",errors==0);

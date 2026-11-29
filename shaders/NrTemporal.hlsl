@@ -17,6 +17,7 @@
 // preset that only ever knew "temporal on" keeps producing what it produced.
 #include "NrProtection.hlsli"
 #include "NrCorrection.hlsli"
+#include "NrTemporalGuide.hlsli"
 Texture2D<float4> Base:register(t0);
 Texture2D<float4> Raw:register(t1);
 Texture2D<float4> History:register(t2);
@@ -35,15 +36,7 @@ cbuffer Settings:register(b0){
     float NeutralProtection;float ColorRetention;float LuminanceRetention;float ShadowProtection;
     float4 CorrectionReserved;
 }
-float GuideChannel(float c){
-    // The matching tolerance must distinguish visible changes in shadows,
-    // not treat a several-fold linear-light change as the same observation.
-    // Retain the bounded signed HDR mapping, then use the sRGB transfer for
-    // guide distance only. Residuals and the output remain signed linear.
-    float mapped=abs(c)/(1+abs(c));
-    return sign(c)*(mapped<=.0031308?12.92*mapped:1.055*pow(mapped,1.0/2.4)-.055);
-}
-float3 Guide(float3 c){return float3(GuideChannel(c.r),GuideChannel(c.g),GuideChannel(c.b));}
+float3 Guide(float3 c){return NrTemporalGuide(c);}
 float RebaseResidual(float base,float raw,float correction){
     // A valid old residual can exceed a darker current base. As in
     // NrResidualComposite::shadowSafe, compress extra darkening smoothly
@@ -120,6 +113,27 @@ bool GatherHistory(float2 previous,float3 color,out float4 result){
     result/=mass;
     return true;
 }
+// AMD motion history is attached to an observed source surface, not merely to
+// a bilinear colour mixture. Validate the four history taps separately: a
+// fractional vector on a silhouette must not import the adjacent surface's
+// neural relighting. Keep the current neural image completely untouched when
+// the actual surface has no supported history. The returned mass also gives a
+// continuous confidence at boundaries instead of an all-or-nothing switch.
+bool GatherSourceHistory(float2 previous,float3 color,out float4 result,out float mass){
+    int2 a=int2(floor(previous));float2 f=frac(previous);
+    result=0;mass=0;
+    [unroll]for(int y=0;y<2;++y)[unroll]for(int x=0;x<2;++x){
+        int2 n=a+int2(x,y);float w=(x?f.x:1-f.x)*(y?f.y:1-f.y);
+        if(w<=0||!Inside(n))continue;
+        float4 guide=PreviousGuide[n],history=History[n];
+        if(!all(isfinite(guide))||!all(isfinite(history))||guide.a<.999||history.a<.999)continue;
+        float3 delta=abs(color-guide.rgb);
+        w*=1-smoothstep(.008,.04,max(delta.r,max(delta.g,delta.b)));
+        result+=w*history;mass+=w;
+    }
+    if(mass<=.001)return false;
+    result/=mass;return true;
+}
 groupshared float4 TileResidual[100];
 groupshared float4 TilePosition[100];
 groupshared float TileError[100];
@@ -193,29 +207,50 @@ groupshared float TileError[100];
     uint center=(local.y+1)*10+local.x+1;
     if(observesCorrection&&HistoryWeight>0&&TilePosition[center].z>0){
         previous=TilePosition[center].xy;
-        float error=0,maximumError=0;bool valid=true;float3 lo=current,hi=current;
+        const bool adaptive=reserved.y>0.5;
+        float error=0,maximumError=0,accepted=0;bool valid=true;float3 lo=current,hi=current;
         [unroll]for(int y=-1;y<=1;++y)[unroll]for(int x=-1;x<=1;++x){
             int2 n=p+int2(x,y);uint tap=center+y*10+x;
             float2 previousN=TilePosition[tap].xy;
-            if(TilePosition[tap].z==0){valid=false;continue;}
-            if(any(abs((previousN-n)-(previous-p))>2)){valid=false;continue;}
+            if(TilePosition[tap].z==0){if(!adaptive)valid=false;continue;}
+            float neighbourhoodWeight=1;
+            const float2 motionDifference=abs((previousN-n)-(previous-p));
+            if(adaptive)neighbourhoodWeight=1-smoothstep(.5,2,max(motionDifference.x,motionDifference.y));
+            else if(any(motionDifference>2)){valid=false;continue;}
             float3 residualN=TileResidual[tap].rgb;
-            if(TileResidual[tap].a==0){valid=false;continue;}
+            if(TileResidual[tap].a==0){if(!adaptive)valid=false;continue;}
+            // A neighbouring moving object cannot veto a stationary surface,
+            // or widen its residual clamp. The centre still needs its own
+            // source-matched history below; missing support only lowers weight.
+            if(adaptive){
+                float3 sourceDelta=abs(Guide(Base[n].rgb)-Guide(base.rgb));
+                neighbourhoodWeight*=1-smoothstep(.008,.04,max(sourceDelta.r,max(sourceDelta.g,sourceDelta.b)));
+                if(neighbourhoodWeight<=0)continue;
+                accepted+=neighbourhoodWeight;
+            }
             // Route 4 accumulates a half-resolution signal, so the full-band tile
             // residual is not the quantity being filtered. Its spatial agreement
             // still gates motion validity, but the box must come from the
             // reconstructed low-frequency observation instead.
             if(Route==4){float3 lowN;if(!Reconstruct(n,Guide(Base[n].rgb),lowN)){valid=false;continue;}residualN=lowN;}
-            float e=TileError[tap];error+=e/9;maximumError=max(maximumError,e);lo=min(lo,residualN);hi=max(hi,residualN);
+            float e=TileError[tap];
+            if(adaptive){e*=neighbourhoodWeight;residualN=lerp(current,residualN,neighbourhoodWeight);}
+            error+=e/9;maximumError=max(maximumError,e);lo=min(lo,residualN);hi=max(hi,residualN);
         }
         float q=(1-smoothstep(.008,.04,error))*(1-smoothstep(.025,.10,maximumError));
+        if(adaptive){
+            const float centerError=TileError[center];
+            q*=smoothstep(1,5,accepted)*(1-smoothstep(.008,.04,centerError));
+            valid=TileResidual[center].a>0;
+        }
         // Route 1 (static): accumulate only where the patch is essentially
         // still. No smooth falloff: any real motion publishes immediately, which
         // is what makes this the tier with the least ghosting risk.
         if(Route==1)q=maximumError<.008?1:0;
         if(valid&&q>0){
             float4 old=0;bool historyValid=true;
-            if(Route==4)historyValid=GatherHistory(previous,Guide(base.rgb),old);
+            if(adaptive){float mass;historyValid=GatherSourceHistory(previous,Guide(base.rgb),old,mass);q*=mass;}
+            else if(Route==4)historyValid=GatherHistory(previous,Guide(base.rgb),old);
             else old=Bilinear(History,previous);
             if(historyValid&&all(isfinite(old))&&old.a>=.999){
                 float3 margin=.02+q*abs(old.rgb);

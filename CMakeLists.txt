@@ -380,6 +380,7 @@ veyra_add_compute_shader(veyra_shader_nr_downsample NrDownsample)
 veyra_add_compute_shader(veyra_shader_nr_residual NrResidualComposite)
 veyra_add_compute_shader(veyra_shader_nr_stack_refine NrStackRefine)
 veyra_add_compute_shader(veyra_shader_nr_temporal NrTemporal)
+veyra_add_compute_shader(veyra_shader_nr_temporal_reduce NrTemporalReduce)
 # Stage-5 output stabiliser (anti-flicker, default off).
 veyra_add_compute_shader(veyra_shader_nr_hold NrHold)
 # NR inference reuse (realtime preview only, default off).
@@ -769,7 +770,7 @@ if(VEYRA_FFMPEG_ROOT AND EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavformat/avform
 
   # veyra_sources: product input sources (Playbook R3/R7). MediaFileSource
   # composes veyra_media; no second decode implementation exists.
-  add_dependencies(veyra_pipeline veyra_shader_effect_exclusion veyra_shader_hud_lock_update veyra_shader_hud_lock_compose veyra_shader_sr_resolve veyra_shader_nr_downsample veyra_shader_nr_residual veyra_shader_nr_stack_refine veyra_shader_nr_temporal veyra_shader_nr_hold veyra_shader_nr_reuse_compose veyra_shader_nr_reuse_warp veyra_shader_flow_adapt veyra_shader_flow_refine veyra_shader_flow_fill veyra_shader_flow_claim veyra_shader_vfg_shot_change)
+  add_dependencies(veyra_pipeline veyra_shader_effect_exclusion veyra_shader_hud_lock_update veyra_shader_hud_lock_compose veyra_shader_sr_resolve veyra_shader_nr_downsample veyra_shader_nr_residual veyra_shader_nr_stack_refine veyra_shader_nr_temporal veyra_shader_nr_temporal_reduce veyra_shader_nr_hold veyra_shader_nr_reuse_compose veyra_shader_nr_reuse_warp veyra_shader_flow_adapt veyra_shader_flow_refine veyra_shader_flow_fill veyra_shader_flow_claim veyra_shader_vfg_shot_change)
   add_library(veyra_sources STATIC
     src/source/NativeCaptureSink.cpp
     src/source/MediaFileSource.cpp
@@ -1695,9 +1696,18 @@ add_executable(veyra_sr_reconstruction_tests tests/integration/SrReconstructionT
   add_executable(veyra_nr_stack_quality_probe tests/radeon/NrStackQualityProbe.cpp)
   target_compile_features(veyra_nr_stack_quality_probe PRIVATE cxx_std_20)
   target_link_libraries(veyra_nr_stack_quality_probe PRIVATE veyra_engine)
+  add_executable(veyra_nr_recorded_replay tests/radeon/NrRecordedReplay.cpp)
+  target_compile_features(veyra_nr_recorded_replay PRIVATE cxx_std_20)
+  target_link_libraries(veyra_nr_recorded_replay PRIVATE veyra_pipeline)
+  add_executable(veyra_hdr_matched_probe tests/radeon/HdrMatchedProbe.cpp)
+  target_compile_features(veyra_hdr_matched_probe PRIVATE cxx_std_20)
+  target_link_libraries(veyra_hdr_matched_probe PRIVATE veyra_engine)
   add_executable(veyra_nr_stack_refine_gpu_tests tests/radeon/NrStackRefineGpuTests.cpp)
   target_compile_features(veyra_nr_stack_refine_gpu_tests PRIVATE cxx_std_20)
   target_link_libraries(veyra_nr_stack_refine_gpu_tests PRIVATE veyra_base d3d12 dxgi)
+  add_executable(veyra_video_hdr_curve_gpu_tests tests/radeon/VideoHdrCurveGpuTests.cpp)
+  target_compile_features(veyra_video_hdr_curve_gpu_tests PRIVATE cxx_std_20)
+  target_link_libraries(veyra_video_hdr_curve_gpu_tests PRIVATE veyra_base d3d12 dxgi)
   add_dependencies(veyra_nr_stack_refine_gpu_tests veyra_shader_nr_stack_refine)
   # NR inference reuse against full inference on a real video (offline readbacks).
   add_executable(veyra_nr_reuse_quality_probe tests/integration/NrReuseQualityProbe.cpp)

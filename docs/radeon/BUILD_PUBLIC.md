@@ -1,8 +1,8 @@
 # Building the Radeon community preview
 
-This is the modified source for `v1.0.0`, based on the Radeon fork commit `a4ccd7ac98c7aad89da6437fd513da19eccbc2d8` and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-11-27. It is not an upstream Veyra release.
+This is the modified source for `v1.0.1`, extending the Radeon 1.0.0 fork and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-11-29. It is not an upstream Veyra release.
 
-Release source/build manifests identify the exact shipped files. The source retains the accepted NR baseline and excludes the uninstalled source-anchor experiment. `ColorApply` is unchanged in this release. Source/hash correspondence is not a claim of byte-for-byte reproducible MSVC output. The open FSR library build has completed; application integration, GPU and packaging validation must be recorded separately before publication.
+Release source/build manifests identify the exact shipped files. This version includes the verified two-layer source-anchored NR stabilization, HDR luminance-curve correction and first-run shader-compiler packaging fix. `ColorApply` is unchanged in this release. Source/hash correspondence is not a claim of byte-for-byte reproducible MSVC output. Actual Radeon comparison and integration coverage is recorded in [RELEASE_1.0.1_VALIDATION.md](RELEASE_1.0.1_VALIDATION.md).
 
 ## Dependencies
 
@@ -14,7 +14,7 @@ The FFmpeg prefix must also provide the matching `libavfilter/avfilter.h` from t
 
 The current graph still has a build dependency on the NVIDIA Optical Flow SDK headers (`NvOFInterface/nvOpticalFlowCommon.h`), even though NVIDIA optical flow is disabled in this Radeon configuration. Supply the external 5.0.7 SDK directory. The sinks also require `nv-codec-headers` n13.0.19.0 (`include/ffnvcodec/nvEncodeAPI.h`). The portable update manifest code requires OpenSSL Crypto; the accepted build used OpenSSL 3.6.1. Supply matching headers and an import library and retain the corresponding runtime when packaging.
 
-Some optional interfaces still require separately licensed SDK headers to compile. Their presence in the build inputs does not grant permission to redistribute their binaries or models. The public runtime includes the source-built SDK 1.1.4 open FSR API monolith and excludes FidelityFX SDK 2.3.0 signed DLLs, FSR 4 ML components and NR model weights. The SDK 2.3.0 headers below are external compilation inputs for the compatibility adapter; its signed runtime trio is not a packaging dependency. Proprietary third-party source is not part of this repository.
+Some optional interfaces still require separately licensed SDK headers to compile. Their presence in the build inputs does not grant permission to redistribute their binaries or models. The public runtime includes the source-built SDK 1.1.4 open FSR API monolith and excludes FidelityFX SDK 2.3.0 signed DLLs and FSR 4 ML components. The standalone NR bundle is documented separately in [NR_BUNDLE_PROVENANCE.md](NR_BUNDLE_PROVENANCE.md). The SDK 2.3.0 headers below are external compilation inputs for the compatibility adapter; its signed runtime trio is not a packaging dependency. Proprietary third-party source is not part of this repository.
 
 ## Application configuration
 
@@ -35,7 +35,7 @@ cmake -S . -B build-radeon -G Ninja `
   -DVEYRA_AMF_SDK_ROOT=C:/deps/AMF-1.5.3/amf/public `
   -DVEYRA_DXC_EXECUTABLE=C:/deps/dxc/bin/x64/dxc.exe `
   -DVEYRA_RADEON_FORK=ON `
-  -DVEYRA_DISPLAY_VERSION=1.0.0 `
+  -DVEYRA_DISPLAY_VERSION=1.0.1 `
   -DVEYRA_UPDATE_INSTALL_ENABLED=OFF `
   -DVEYRA_UPDATE_REPOSITORY= `
   -DVEYRA_UPDATE_PUBLIC_KEY= `
@@ -59,7 +59,7 @@ The application target builds its dependent launcher, update worker and shaders.
 
 The accepted RIFE provider is a separate Veyra-built shared library, not the direct in-process `VEYRA_ENABLE_RIFE_DML` option. Its ABI compatibility filename is `runtime/experimental/anr/nvngx_dlssg.dll`; it is not NVIDIA's DLL. Build with `scripts/radeon/build_rife_dml.ps1`, supplying `-Compiler`, `-Dependencies`, `-Output` and `-NgxHeaders`. That helper compiles `RifeParameterAbi.cpp`, `RifeVideoFgProvider.cpp` and the DirectML RIFE backend. The required DirectML 1.15.4 headers and DirectMLX headers are external build inputs. `third_party/rife/UPSTREAM.json` pins the RIFE model provenance and hashes.
 
-The NR host library's corresponding source is a separate dependency artifact. NR weights are not included and must not be inferred from the host library's MIT license.
+The NR host library's corresponding source is a separate dependency artifact. The program ZIP includes the pinned Small/Original model bundle; its weights are not part of the host library's MIT source license. Preserve their original notices and the recorded provenance.
 
 ## Open FSR runtime
 

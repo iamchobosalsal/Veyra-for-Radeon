@@ -1,10 +1,15 @@
-// Smooth spatial confidence to reduce frame-to-frame gate modulation.
-// Neither the input image nor neural output is blurred by this confidence filter.
-// Later passes retain broad relighting and supported fine/mid-scale changes.
-// Layer 1 bypasses this shader entirely. Both real model passes still execute.
+// Preserve the second layer's learned reconstruction; later recursive layers
+// can use the legacy spatial confidence guard. Layer 1 bypasses this pass.
 Texture2D<float4> inputImage : register(t0);
 Texture2D<float4> neuralImage : register(t1);
 RWTexture2D<float4> refinedImage : register(u0);
+cbuffer ReconstructionPolicy : register(b0) {
+    // The two-layer path keeps the model's learned denoising, surface shading
+    // and detail. The following motion-guided residual pass can stabilise those
+    // changes without vetoing all spatial differences from the first layer.
+    // Later recursive layers can retain the old guard.
+    uint PreserveReconstruction;
+};
 
 // Separable radius-32 Gaussian (sigma 12), in signed square-root RGB. Blurring
 // only the neural CHANGE preserves the input, rather than blurring the image.
@@ -21,6 +26,15 @@ float weight(int i) { return exp(-float(i*i)*(1.0/288.0)); }
 void main(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID,
           uint3 tid:SV_GroupThreadID,uint index:SV_GroupIndex) {
     uint w,h;inputImage.GetDimensions(w,h);
+    // Uniform branch before any group barrier; every thread takes the same
+    // policy, including partial dispatch groups at the image edges.
+    if(PreserveReconstruction!=0) {
+        if(id.x>=w||id.y>=h)return;
+        const float4 source=inputImage[id.xy];
+        const float3 reconstruction=neuralImage[id.xy].rgb;
+        refinedImage[id.xy]=all(isfinite(reconstruction))?float4(reconstruction,source.a):source;
+        return;
+    }
     float norm=0;
     [unroll] for(int k=-32;k<=32;++k)norm+=weight(k);
     [loop] for(uint batch=0;batch<5;++batch) {
