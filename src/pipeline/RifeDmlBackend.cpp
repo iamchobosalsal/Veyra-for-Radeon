@@ -236,13 +236,77 @@ float4 sampleA(float2 p){int2 a=int2(floor(p));float2 t=p-a;int2 lim=int2(W,H)-1
 float4 sampleB(float2 p){int2 a=int2(floor(p));float2 t=p-a;int2 lim=int2(W,H)-1;return lerp(lerp(decode(B.Load(int3(clamp(a,0,lim),0))),decode(B.Load(int3(clamp(a+int2(1,0),0,lim),0))),t.x),lerp(decode(B.Load(int3(clamp(a+int2(0,1),0,lim),0))),decode(B.Load(int3(clamp(a+1,0,lim),0))),t.x),t.y);}
 float tensor(uint c,int2 p,bool mask){p=clamp(p,0,int2(PW,PH)-1);uint i=(c*PH+p.y)*PW+p.x;uint packed=mask?T1.Load((i>>1)*4):T0.Load((i>>1)*4);return f16tof32(packed>>((i&1)*16));}
 float sampleT(uint c,float2 p,bool mask){int2 a=int2(floor(p));float2 t=p-a;return lerp(lerp(tensor(c,a,mask),tensor(c,a+int2(1,0),mask),t.x),lerp(tensor(c,a+int2(0,1),mask),tensor(c,a+1,mask),t.x),t.y);}
+static const float3 luma = float3(.2126, .7152, .0722);
+float3 sdrTexel(Texture2D<float4> frame, int2 pixel) {
+    return frame.Load(int3(clamp(pixel, 0, int2(W,H)-1), 0)).rgb;
+}
+// Derivative of the same bilinear surface used to sample the endpoint.
+float3 sdrEndpoint(Texture2D<float4> frame, float2 position, out float2 gradient) {
+    int2 pixel = int2(floor(position));
+    float2 t = position - pixel;
+    float3 c00 = sdrTexel(frame, pixel);
+    float3 c10 = sdrTexel(frame, pixel + int2(1,0));
+    float3 c01 = sdrTexel(frame, pixel + int2(0,1));
+    float3 c11 = sdrTexel(frame, pixel + 1);
+    gradient = float2(dot(lerp(c10-c00, c11-c01, t.y), luma),
+                      dot(lerp(c01-c00, c11-c10, t.x), luma));
+    return lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
+}
+float3 refineSdrMidpoint(int2 pixel, float2 flowA, float2 flowB, float visibility) {
+    float2 gradientA, gradientB;
+    float3 a = sdrEndpoint(A, pixel + flowA, gradientA);
+    float3 b = sdrEndpoint(B, pixel + flowB, gradientB);
+    float alignment = dot(gradientA, gradientB);
+    float strength = dot(gradientA, gradientA) + dot(gradientB, gradientB);
+    float2 motionSpan = flowA - flowB;
+    // Both endpoints must see a similarly oriented edge. At an occlusion
+    // retain the network's motion and visibility estimate.
+    if (alignment > .25 * strength && strength > .00012 &&
+        dot(motionSpan, motionSpan) > .25 && visibility > .08 && visibility < .92) {
+        float2 gradient = gradientA + gradientB;
+        float2 shift = gradient * (dot(b-a, luma) / (dot(gradient, gradient) + .0002));
+        // A symmetric correction refines the two endpoints without shifting
+        // the midpoint towards either one. Bound it to one output pixel.
+        shift /= max(1.0, length(shift));
+        float3 alignedA = sampleA(pixel + flowA + shift).rgb;
+        float3 alignedB = sampleB(pixel + flowB - shift).rgb;
+        float oldError = dot(abs(b-a), luma);
+        float newError = dot(abs(alignedB-alignedA), luma);
+        float trust = saturate((oldError - newError) / (oldError + .003));
+        a = lerp(a, alignedA, trust);
+        b = lerp(b, alignedB, trust);
+    }
+    float3 midpoint = lerp(b, a, visibility);
+    // For nearly integral motion a bilinear warp can soften a contour even
+    // when the original pixels match. Verify the same three-texel patch in
+    // both frames before using the original samples at the midpoint.
+    int2 motion = int2(round(motionSpan * .5));
+    float2 distance = max(abs(flowA-motion), abs(flowB+motion));
+    float phase = max(distance.x, distance.y);
+    if (any(motion != 0) && phase < .5 && strength > .000025) {
+        int2 pa = pixel + motion, pb = pixel - motion;
+        float3 actualA = sdrTexel(A, pa), actualB = sdrTexel(B, pb);
+        float3 error = abs(actualA - actualB);
+        error = max(error, abs(sdrTexel(A, pa+int2(1,0)) - sdrTexel(B, pb+int2(1,0))));
+        error = max(error, abs(sdrTexel(A, pa+int2(0,1)) - sdrTexel(B, pb+int2(0,1))));
+        float patchError = max(error.r, max(error.g, error.b));
+        float match = (1-smoothstep(.2, .5, phase)) * (1-smoothstep(.004, .018, patchError));
+        midpoint = lerp(midpoint, lerp(actualB, actualA, visibility), match);
+    }
+    return midpoint;
+}
 [numthreads(8,8,1)] void main(uint3 p:SV_DispatchThreadID){p.x*=2;
  if(Mode==0){if(p.x>=PW||p.y>=PH)return;float2 q=(p.xy+.5)*float2(W,H)/float2(MW,MH)-.5;float4 a=proxy(sampleA(q)),b=proxy(sampleB(q)),a1=proxy(sampleA(q+float2(float(W)/MW,0))),b1=proxy(sampleB(q+float2(float(W)/MW,0)));uint i=p.y*PW+p.x;
   if(p.y>=MH||p.x>=MW){a=b=0;}if(p.y>=MH||p.x+1>=MW){a1=b1=0;}
   for(uint c=0;c<3;c++){T0.Store(2*(c*PW*PH+i),f32tof16(a[c])|(f32tof16(a1[c])<<16));T1.Store(2*(c*PW*PH+i),f32tof16(b[c])|(f32tof16(b1[c])<<16));}T2.Store(2*i,0x38003800);
  }else{for(uint j=0;j<2;j++){if(p.x>=W||p.y>=H)return;float2 q=(p.xy+.5)*float2(MW,MH)/float2(W,H)-.5;float2 scale=float2(W,H)/float2(MW,MH);
   float2 f0=float2(sampleT(0,q,false),sampleT(1,q,false))*scale,f1=float2(sampleT(2,q,false),sampleT(3,q,false))*scale;float m=saturate(sampleT(0,q,true));
-  O[p.xy]=float4(encode(lerp(sampleB(p.xy+f1).rgb,sampleA(p.xy+f0).rgb,m)),1);p.x++;
+  float3 rgb;
+  if (Encoding==0 && (MW<W || MH<H))
+      rgb=refineSdrMidpoint(p.xy,f0,f1,m);
+  else
+      rgb=encode(lerp(sampleB(p.xy+f1).rgb,sampleA(p.xy+f0).rgb,m));
+  O[p.xy]=float4(rgb,1);p.x++;
  }}}
 )";
 struct Shader {

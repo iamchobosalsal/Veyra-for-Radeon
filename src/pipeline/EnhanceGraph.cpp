@@ -2400,7 +2400,10 @@ bool EnhanceGraph::createViews()
                 true,layer->stackSourceAnchored))return false;
         }else layer->stackTemporal().close();
         if(refine){
-            stagedSrv(layer->input(),DXGI_FORMAT_R16G16B16A16_FLOAT,nrStackRefinePass_,3*k);
+            // The eligible SDR stack shares geometry and alpha throughout.
+            // Its second input already contains the first model's colour shift.
+            auto* reference=layer->stackSourceAnchored?first->input():layer->input();
+            stagedSrv(reference,DXGI_FORMAT_R16G16B16A16_FLOAT,nrStackRefinePass_,3*k);
             stagedSrv(layer->finalRgba(),DXGI_FORMAT_R16G16B16A16_FLOAT,nrStackRefinePass_,3*k+1);
             auto* refined=layer->stackStabilised?layer->stackTemporal().raw():layer->residual();
             makeUav(context_.device(),refined,DXGI_FORMAT_R16G16B16A16_FLOAT,cpu(nrStackRefinePass_,3*k+2));
@@ -4011,7 +4014,17 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                     // reconstruction. Other layouts retain their spatial guard.
                     auto* refined=layer->stackStabilised?layer->stackTemporal().raw():layer->residual();
                     tracker_.transition(list,refined,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                    const float policy[8]={std::bit_cast<float>(unsigned(layer->stackSourceAnchored))};
+                    float toneWeight=0;
+                    if(layer->stackSourceAnchored){
+                        const auto& first=*nrInstances_.front();
+                        tracker_.transition(list,first.input(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        if(first.model.style==0&&layer->model.style==0&&
+                           !first.residualSettings.correction.enabled&&!layer->residualSettings.correction.enabled){
+                            toneWeight=std::clamp(std::min({first.model.intensity,layer->model.intensity,
+                                first.residualSettings.total,layer->residualSettings.total}),0.f,1.f);
+                        }
+                    }
+                    const float policy[8]={std::bit_cast<float>(unsigned(layer->stackSourceAnchored)),toneWeight};
                     nrStackRefinePass_.bind(list,policy,gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)).ptr,
                         gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)+2).ptr);
                     list->Dispatch((nrW+15)/16,(nrH+15)/16,1);

@@ -1,8 +1,8 @@
 # Building the Radeon community preview
 
-This is the modified source for `v1.0.1`, extending the Radeon 1.0.0 fork and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-11-29. It is not an upstream Veyra release.
+This is the modified source for `v1.0.2`, extending the Radeon 1.0.1 fork and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-11-30. It is not an upstream Veyra release.
 
-Release source/build manifests identify the exact shipped files. This version includes the verified two-layer source-anchored NR stabilization, HDR luminance-curve correction and first-run shader-compiler packaging fix. `ColorApply` is unchanged in this release. Source/hash correspondence is not a claim of byte-for-byte reproducible MSVC output. Actual Radeon comparison and integration coverage is recorded in [RELEASE_1.0.1_VALIDATION.md](RELEASE_1.0.1_VALIDATION.md).
+Release source/build manifests identify the exact shipped files. This version includes adapter-specific recording, the Radeon initial colour look, SDR two-layer NR tone refinement and the updated RIFE midpoint shader. `ColorApply` is unchanged in this release. Source/hash correspondence is not a claim of byte-for-byte reproducible MSVC output. Actual Radeon comparison and integration coverage is recorded in [RELEASE_1.0.2_VALIDATION.md](RELEASE_1.0.2_VALIDATION.md).
 
 ## Dependencies
 
@@ -35,7 +35,7 @@ cmake -S . -B build-radeon -G Ninja `
   -DVEYRA_AMF_SDK_ROOT=C:/deps/AMF-1.5.3/amf/public `
   -DVEYRA_DXC_EXECUTABLE=C:/deps/dxc/bin/x64/dxc.exe `
   -DVEYRA_RADEON_FORK=ON `
-  -DVEYRA_DISPLAY_VERSION=1.0.1 `
+  -DVEYRA_DISPLAY_VERSION=1.0.2 `
   -DVEYRA_UPDATE_INSTALL_ENABLED=OFF `
   -DVEYRA_UPDATE_REPOSITORY= `
   -DVEYRA_UPDATE_PUBLIC_KEY= `

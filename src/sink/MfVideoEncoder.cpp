@@ -96,7 +96,7 @@ std::wstring attributeString(IMFAttributes* attributes,const GUID& key){
     std::wstring value(raw,length);CoTaskMemFree(raw);return value;
 }
 
-struct MftCandidate {ComPtr<IMFActivate> activate;std::wstring name;};
+struct MftCandidate {ComPtr<IMFActivate> activate;std::wstring name;bool matchesAdapter=false;};
 
 std::wstring vendorKeyword(uint32_t vendorId){
     switch(vendorId){
@@ -117,26 +117,68 @@ bool containsFold(const std::wstring& haystack,const std::wstring& needle){
     return false;
 }
 
-// All hardware MFTs that accept NV12 input and produce the requested codec,
-// ordered so the active adapter's own vendor comes first. (mfenc.c:
-// MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE |
-// MFT_ENUM_FLAG_SORTANDFILTER, ...); the vendor preference is Veyra's, because
-// a machine can carry several vendors' MFTs and only one has the hardware.)
-bool listHardwareMfts(bool hevc,uint32_t adapterVendorId,std::vector<MftCandidate>& candidates,std::wstring& detail){
+std::wstring adapterInstanceId(uint64_t luid){
+    DISPLAYCONFIG_ADAPTER_NAME info{};
+    info.header.type=DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+    info.header.size=sizeof(info);
+    info.header.adapterId=std::bit_cast<LUID>(luid);
+    if(!luid||DisplayConfigGetDeviceInfo(&info.header)!=ERROR_SUCCESS)return {};
+    std::wstring path=info.adapterDevicePath;
+    // DisplayConfig returns a device interface path. Registrations can store
+    // the same PnP instance as PCI\VEN_...\instance, without the class GUID.
+    if(!path.starts_with(LR"(\\?\)"))return {};
+    const size_t end=path.rfind(L"#{");
+    if(end==std::wstring::npos||end<=4)return {};
+    path=path.substr(4,end-4);
+    std::replace(path.begin(),path.end(),L'#',L'\\');
+    return path;
+}
+
+bool advertisesInstance(IMFAttributes* registration,const std::wstring& instance){
+    if(instance.empty())return false;
+    // Some drivers publish the PnP ID under a driver-specific string attribute.
+    // Inspect strings only, without activating a transform on the wrong GPU.
+    UINT32 count=0;
+    registration->GetCount(&count);
+    for(UINT32 i=0;i<count;++i){
+        GUID key{};
+        MF_ATTRIBUTE_TYPE type{};
+        if(FAILED(registration->GetItemByIndex(i,&key,nullptr))||
+           FAILED(registration->GetItemType(key,&type))||type!=MF_ATTRIBUTE_STRING)continue;
+        auto path=attributeString(registration,key);
+        std::replace(path.begin(),path.end(),L'#',L'\\');
+        if(containsFold(path,instance))return true;
+    }
+    return false;
+}
+
+bool listHardwareMfts(bool hevc,uint32_t adapterVendorId,uint64_t adapterLuid,bool scoped,std::vector<MftCandidate>& candidates,std::wstring& detail){
     MFT_REGISTER_TYPE_INFO inputInfo{MFMediaType_Video,MFVideoFormat_NV12};
     MFT_REGISTER_TYPE_INFO outputInfo{MFMediaType_Video,hevc?MFVideoFormat_HEVC:MFVideoFormat_H264};
     IMFActivate** activates=nullptr;UINT32 count=0;
-    const HRESULT listed=MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,&inputInfo,&outputInfo,&activates,&count);
-    if(FAILED(listed)){detail=L"系统编码器枚举失败";log::error("mf-encoder",std::format("MFTEnumEx failed hr={}",hrName(listed)));return false;}
+    constexpr UINT32 flags=MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER;
+    HRESULT listed=S_OK;
+    if(scoped){
+        ComPtr<IMFAttributes> filter;
+        const LUID luid=std::bit_cast<LUID>(adapterLuid);
+        listed=MFCreateAttributes(&filter,1);
+        if(SUCCEEDED(listed))listed=filter->SetBlob(MFT_ENUM_ADAPTER_LUID,reinterpret_cast<const BYTE*>(&luid),sizeof(luid));
+        if(SUCCEEDED(listed))listed=MFTEnum2(MFT_CATEGORY_VIDEO_ENCODER,flags,&inputInfo,&outputInfo,filter.Get(),&activates,&count);
+    }else{
+        listed=MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,flags,&inputInfo,&outputInfo,&activates,&count);
+    }
+    if(FAILED(listed)){detail=L"系统编码器枚举失败";log::warn("mf-encoder",std::format("MFT enumeration failed adapterLuid={:X} hr={}",adapterLuid,hrName(listed)));return false;}
     if(count==0){
         detail=hevc?L"系统里没有可用的 HEVC 硬件编码器":L"系统里没有可用的 H.264 硬件编码器";
         log::warn("mf-encoder","no hardware MFT for the requested codec");CoTaskMemFree(activates);return false;
     }
     const auto keyword=vendorKeyword(adapterVendorId);
+    const auto instance=adapterInstanceId(adapterLuid);
     for(UINT32 index=0;index<count;++index){
         const auto name=attributeString(activates[index],MFT_FRIENDLY_NAME_Attribute);
-        log::info("mf-encoder",std::format("candidate[{}] {} nv12->{} vendorMatch={}",index,narrowUtf8(name),hevc?"HEVC":"H264",containsFold(name,keyword)));
         MftCandidate candidate;candidate.name=name;
+        candidate.matchesAdapter=advertisesInstance(activates[index],instance);
+        log::info("mf-encoder",std::format("candidate[{}] {} nv12->{} vendorMatch={} adapterMatch={}",index,narrowUtf8(name),hevc?"HEVC":"H264",containsFold(name,keyword),candidate.matchesAdapter));
         activates[index]->QueryInterface(IID_PPV_ARGS(&candidate.activate));
         if(candidate.activate)candidates.push_back(std::move(candidate));
     }
@@ -144,6 +186,7 @@ bool listHardwareMfts(bool hevc,uint32_t adapterVendorId,std::vector<MftCandidat
     CoTaskMemFree(activates);
     if(candidates.empty()){detail=L"系统硬件编码器无法激活";return false;}
     std::stable_sort(candidates.begin(),candidates.end(),[&](const MftCandidate& a,const MftCandidate& b){
+        if(a.matchesAdapter!=b.matchesAdapter)return a.matchesAdapter;
         return containsFold(a.name,keyword)&&!containsFold(b.name,keyword);
     });
     return true;
@@ -184,6 +227,7 @@ private:
     bool convertToNv12(unsigned frameSlot,bool generated);
     bool sampleFromPacked(int64_t pts,IMFSample** sample);
     bool openTransform(const EncoderConfig& config);
+    bool selectTransform(uint32_t vendorId,uint64_t adapterLuid,bool scoped);
     bool submitSample(IMFSample* sample);
 
     gfx::D3D12DeviceContext* ctx_=nullptr;
@@ -279,10 +323,18 @@ bool MfVideoEncoder::open(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& rin
 bool MfVideoEncoder::openTransform(const EncoderConfig& config){
     if(!acquireMediaFoundation())return false;
     mfAcquired_=true;
+    if(!config.adapterLuid||!selectTransform(config.adapterVendorId,config.adapterLuid,true)){
+        if(!selectTransform(config.adapterVendorId,config.adapterLuid,false))return false;
+    }
+    if(!check(transform_->GetOutputStreamInfo(outputId_,&outputInfo_),L"GetOutputStreamInfo"))return false;
+    outputProvidesSamples_=(outputInfo_.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))!=0;
+    return true;
+}
+
+bool MfVideoEncoder::selectTransform(uint32_t vendorId,uint64_t adapterLuid,bool scoped){
     std::vector<MftCandidate> candidates;std::wstring detail;
-    if(!listHardwareMfts(hevc_,config.adapterVendorId,candidates,detail)){
+    if(!listHardwareMfts(hevc_,vendorId,adapterLuid,scoped,candidates,detail)){
         error_=detail;
-        log::error("mf-encoder",std::format("no hardware MFT: {}",narrowUtf8(detail)));
         return false;
     }
     // Negotiate against the candidates in vendor-preference order: an MFT from
@@ -317,20 +369,16 @@ bool MfVideoEncoder::openTransform(const EncoderConfig& config){
             // (mfenc.c forces a key frame on the first sample and on I-frames).
             gopLength_=std::max<uint64_t>(1,uint64_t(std::max(1u,fpsNum_))*2/std::max(1u,fpsDen_));
             nextKeyframe_=0;
-            log::info("mf-encoder",std::format("selected MFT {} codec={} extent={}x{} fps={}/{} bitrate={}Mbps",
-                narrowUtf8(friendly_),hevc_?"HEVC":"H264",width_,height_,fpsNum_,fpsDen_,bitrateMbps_));
-            break;
+            log::info("mf-encoder",std::format("selected MFT {} adapterLuid={:X} codec={} extent={}x{} fps={}/{} bitrate={}Mbps",
+                narrowUtf8(friendly_),adapterLuid,hevc_?"HEVC":"H264",width_,height_,fpsNum_,fpsDen_,bitrateMbps_));
+            return true;
         }
         log::warn("mf-encoder",std::format("MFT {} refused the encoder contract; trying the next candidate",narrowUtf8(friendly_)));
+        candidate.activate->ShutdownObject();
         transform_.Reset();events_.Reset();codecApi_.Reset();friendly_.clear();
     }
-    if(transform_==nullptr){
-        log::error("mf-encoder",std::format("no hardware MFT accepted the contract ({} candidates)",candidates.size()));
-        return false;
-    }
-    if(!check(transform_->GetOutputStreamInfo(outputId_,&outputInfo_),L"GetOutputStreamInfo"))return false;
-    outputProvidesSamples_=(outputInfo_.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))!=0;
-    return true;
+    log::warn("mf-encoder",std::format("no hardware MFT accepted the contract adapterLuid={:X} candidates={}",adapterLuid,candidates.size()));
+    return false;
 }
 
 bool MfVideoEncoder::applyRateControl(){

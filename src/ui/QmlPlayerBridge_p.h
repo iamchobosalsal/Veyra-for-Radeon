@@ -722,12 +722,32 @@ struct QmlPlayerBridge::Impl {
     Impl(engine::EngineController& e, std::filesystem::path dataDirectory)
         : engine(e), facade(e, dataDirectory),
           dataDir(dataDirectory.empty() ? runtime::localDataDirectory() : dataDirectory) {
+#ifdef VEYRA_RADEON_FORK
+        colourDefaults.enabled = true;
+        colourDefaults.temperature = -13;
+        colourDefaults.highlights = 8;
+        colourDefaults.mixerSaturation[2] = -18; // Yellow.
+        colourDefaultsSaved = true;
+        // Populate only new libraries so deleting or editing a look survives a restart.
+        std::error_code lookFileError;
+        if (!std::filesystem::exists(dataDir / L"color-looks.v1", lookFileError) && !lookFileError) {
+            engine::ColorLookStore looks(dataDir);
+            if (!looks.put(L"맑은 햇빛", colourDefaults, false))
+                veyra::log::warn("ui-colour", "could not save the initial Radeon colour look");
+        }
+#endif
         engine::ColorLookStore colourDefaultsStore(dataDir / L"color-defaults");
         if (colourDefaultsStore.load() && colourDefaultsStore.entries().size() == 1) {
             colourDefaults = colourDefaultsStore.entries().front().color;
             colourDefaultsSaved = true;
         } else if (colourDefaultsStore.corrupt()) {
             veyra::log::warn("ui-colour", "saved colour defaults unreadable; original file preserved");
+        }
+        if (colourDefaultsSaved) {
+            // A restored chain subsequently replaces these initial settings.
+            auto initial = facade.pendingSettings();
+            initial.color = colourDefaults;
+            facade.setPending(initial);
         }
         if (!dataDirectory.empty()) anchorsFile = dataDirectory / L"node-anchors.json";
         if (!anchorsFile.empty()) {

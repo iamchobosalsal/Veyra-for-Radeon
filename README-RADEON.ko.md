@@ -6,17 +6,23 @@
 
 원본 Veyra 프로젝트의 공식 배포판이 아니며, AMD 또는 NVIDIA의 공식 제품도 아닙니다.
 
-이번 버전은 **1.0.1 · Radeon**입니다. Windows x64용 실험 버전이며, [Releases](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases)에서 프로그램과 대응 소스를 제공합니다.
+이번 버전은 **1.0.2 · Radeon**입니다. Windows x64용 실험 버전이며, [Releases](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases)에서 프로그램과 대응 소스를 제공합니다.
 
-[**프로그램 ZIP 다운로드 · Windows x64**](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.1/Veyra-Radeon-1.0.1-AMD-win64-portable.zip) · [릴리스 설명 및 소스](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/tag/v1.0.1)
+[**프로그램 ZIP 다운로드 · Windows x64**](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.2/Veyra-Radeon-1.0.2-AMD-win64-portable.zip) · [릴리스 설명 및 소스](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/tag/v1.0.2)
 
 실행하려면 위 프로그램 ZIP을 받으세요. 저장소의 **Code → Download ZIP**과 `corresponding-source.zip`은 개발용 소스입니다.
 
-**2026-11-29 · 1.0.1 개선:** 두 레이어 NR에서 피부·밝은 부분의 깜빡임을 줄이고, HDR의 밝기·색상 처리와 새 설치의 모델 초기화 오류를 수정했습니다. RX 9070 XT에서 같은 실내·실외 영상을 이전 버전과 비교하고 NR·RIFE·HDR 연동을 확인했습니다. [검증 범위와 결과](docs/radeon/RELEASE_1.0.1_VALIDATION.md)를 함께 제공합니다.
+[사진으로 따라 하는 한국어 매뉴얼 (HTML)](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.2/Veyra-Radeon-Guide.ko.html)을 내려받아 브라우저에서 열면 설치, 캡처 카드 연결, NR 레이어와 프레임 생성 설정을 화면별로 따라갈 수 있습니다.
+
+### 2026-11-30 · 1.0.2 변경 사항
+
+- 내장 그래픽과 외장 Radeon이 같은 이름의 인코더를 제공할 때, 화면 처리에 쓰는 GPU를 먼저 선택합니다. RX 9070 XT에서 4K H.264와 HEVC 녹화가 시작되고 영상과 소리가 MP4에 저장되는 것을 확인했습니다.
+- 새로 설치하면 **맑은 햇빛**이 바로 적용됩니다. 색온도는 −13, 노란색 채도는 −18, 밝은 영역은 +8입니다. 기존에 저장한 색상과 켜기·끄기 선택도 복원합니다.
+- SDR 두 레이어 NR에서 하늘색과 그림자 밝기를 원본에 가깝게 유지하고, 얼굴에 비치는 빛과 주름의 명암을 살렸습니다. RIFE 2배 보간은 움직이는 윤곽을 합성하는 방식을 조정했습니다. [1.0.2 검증 기록](docs/radeon/RELEASE_1.0.2_VALIDATION.md)
 
 NR Small·Original 모델과 공용 실행 자산은 계속 포함합니다. 새 폴더에 압축을 풀면 앱이 동봉 모델을 자동으로 찾습니다. 이전 모델 미포함 소형 ZIP을 받았다면 현재 프로그램 ZIP을 다시 받아 주세요.
 
-## 1.0.1에서 달라진 점
+## 이전 1.0.1의 변경 사항
 
 - **두 레이어 NR 안정화:** 첫 레이어의 입력을 기준으로 프레임 사이의 변화를 구분해, 피부와 밝은 표면의 흔들림을 줄이고 두 번째 모델이 복원한 세부 표현을 유지합니다. 기존 강도·해상도·색상 설정을 낮추는 방식으로 수정하지 않았습니다.
 - **HDR 밝기·색상 수정:** 색상 한 채널의 밝기를 과도하게 증폭하던 처리를 수정했습니다. 대비를 바꿔도 설정한 흰색 최대 밝기와 중간 회색 기준을 유지합니다.
@@ -89,14 +95,14 @@ Radeon용 새 버전은 위 Releases에서 확인하고 **별도 폴더에 설�
 
 원본 업데이트는 변경 내용을 병합하고 Radeon에서 검증한 뒤 별도 릴리스로 제공합니다. 아직 나오지 않은 원본 버전과의 호환성까지 자동 보장하는 구조는 아닙니다.
 
-- 프로그램: `versions/1.0.1/`
+- 프로그램: `versions/1.0.2/`
 - 설정: `runtime_local/user-data-2.0.0/`
-- 동봉 NR 모델: `versions/1.0.1/runtime/amd-nr/assets/`
+- 동봉 NR 모델: `versions/1.0.2/runtime/amd-nr/assets/`
 - 선택한 모델 폴더 위치: `runtime_local/radeon/nr-assets-path.txt` (개인 로컬 파일, 배포본 제외)
 
-릴리스 표시는 `1.0.1`이며 GitHub 릴리스 태그는 `v1.0.1`입니다. 이 포크는 원본 Veyra와 별도 버전 번호를 사용합니다. 기존 1.0.0 폴더와 설정을 보관하고 새 폴더에서 1.0.1을 실행해 주세요.
+Radeon 릴리스 태그는 `v1.0.2`입니다. 압축을 새 폴더에 풀고 최상위의 **Veyra.exe**를 실행하세요.
 
-[1.0.1 검증 기록](docs/radeon/RELEASE_1.0.1_VALIDATION.md)에서 이번에 실제 확인한 범위와 한계를 확인할 수 있습니다. 이전 변경은 [1.0.0 검증 기록](docs/radeon/RELEASE_1.0.0_VALIDATION.md)에 남아 있습니다.
+이전 버전의 측정값도 확인할 수 있습니다. [1.0.1 검증 기록](docs/radeon/RELEASE_1.0.1_VALIDATION.md) · [1.0.0 검증 기록](docs/radeon/RELEASE_1.0.0_VALIDATION.md)
 
 ## 원본 프로젝트에 감사드립니다
 

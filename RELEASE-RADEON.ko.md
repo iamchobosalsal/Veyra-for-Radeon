@@ -1,25 +1,21 @@
-## Veyra for Radeon 1.0.1
+## Veyra for Radeon 1.0.2
 
-**두 레이어 NR의 피부·밝은 영역 깜빡임을 줄이고, HDR 밝기 처리와 새 설치 구성을 개선했습니다.**
+Windows x64용 Radeon 커뮤니티 프리릴리스입니다. 프로그램 ZIP 전체를 새 폴더에 풀고 맨 위의 **Veyra.exe**를 실행하세요. [프로그램 ZIP 다운로드](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.2/Veyra-Radeon-1.0.2-AMD-win64-portable.zip) · [사진으로 따라 하는 한국어 매뉴얼](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.2/Veyra-Radeon-Guide.ko.html)
 
-### 변경 사항
+### 녹화
 
-- 두 레이어 NR에서 원본 입력을 기준으로 결과를 안정화하고, 두 번째 모델이 복원한 디테일을 보존합니다.
-- Video HDR의 휘도·대비·채도 처리를 수정했습니다. 대비 변경으로 흰색 최대 밝기가 낮아지거나 특정 색상이 과도하게 밝아지는 문제를 개선했습니다.
-- 처음 실행할 때 필요한 셰이더를 컴파일할 수 있도록 지원되는 Microsoft 컴파일러를 동봉하고, 패키징 시 실제 컴파일 검사를 추가했습니다.
-- **NR Small·Original 모델과 공용 자산을 모두 포함합니다.** 기존 Veyra 폴더를 별도로 연결하지 않아도 됩니다.
-- FSR 3.1.4와 RIFE 2배 프레임 생성 구성을 유지합니다. 자동 업데이트는 기존과 같이 꺼져 있습니다.
+AMD 내장 그래픽과 외장 그래픽이 같은 이름의 하드웨어 인코더를 제공하면 녹화 시작 시 `MFT type/header negotiation failed`가 뜨는 문제를 수정했습니다. 이제 Veyra가 화면을 처리하는 GPU의 인코더를 먼저 엽니다. RX 9070 XT에서 3840×2160 H.264와 HEVC 테스트 영상을 각각 녹화하고 MP4의 영상과 스테레오 소리를 확인했습니다.
 
-### 다운로드와 실행
+### 색상과 움직임
 
-`Veyra-Radeon-1.0.1-AMD-win64-portable.zip` 전체를 새 폴더에 풀고 최상위 **Veyra.exe**를 실행하세요. `corresponding-source.zip`은 대응 소스이며 실행 파일이 아닙니다.
+- 새 설치는 **맑은 햇빛**으로 시작합니다. 색온도 −13, 노란색 채도 −18, 밝은 영역 +8을 적용합니다. 색상 탭에서 바꾸거나 끄면 다음 실행에도 선택이 유지됩니다.
+- SDR 두 레이어 NR에서 하늘의 푸른색과 그늘의 밝기를 원본에 가깝게 유지하면서 얼굴의 하이라이트와 주름의 명암을 살렸습니다.
+- RIFE 2배 보간에서 움직이는 경계의 위치를 보정해 중간 프레임을 합성합니다.
 
-기존 설치와 설정은 보관하세요. 새 배포본에는 개인 장치 설정·계정·녹화 파일이 포함되지 않습니다. 필요하면 기존 `runtime_local/user-data-2.0.0` 설정 폴더를 백업한 뒤 옮길 수 있습니다.
+### 파일
 
-### 확인한 범위
+처음 사용하는 분은 위 매뉴얼을 내려받아 브라우저에서 여세요. 압축을 푼 프로그램에서도 `versions/1.0.2/docs/radeon/Veyra-Radeon-Guide.ko.html`을 열 수 있습니다. 기존 사용자는 설정을 옮기려면 Veyra를 닫은 뒤 이전 폴더의 `runtime_local/user-data-2.0.0`을 새 폴더의 같은 위치에 복사하세요.
 
-RX 9070 XT에서 같은 실내·실외 영상으로 이전 버전과 비교했고, 두 레이어 NR·RIFE·HDR 및 캐시 없는 첫 실행을 확인했습니다. 실제 사용에서도 깜빡임이 크게 줄었다는 확인을 받았습니다.
+개발용 대응 소스와 다운로드 검증용 `SHA256SUMS.txt`도 제공합니다. [검증 환경과 결과](https://github.com/iamchobosalsal/Veyra-for-Radeon/blob/v1.0.2/docs/radeon/RELEASE_1.0.2_VALIDATION.md)
 
-주요 개선 대상은 두 레이어 SDR NR입니다. 모든 장면의 깜빡임 제거, NVIDIA와 동일한 인물 질감, 모든 Radeon 세대의 지원을 뜻하지 않습니다. 자세한 조건과 측정 결과는 [1.0.1 검증 기록](https://github.com/iamchobosalsal/Veyra-for-Radeon/blob/v1.0.1/docs/radeon/RELEASE_1.0.1_VALIDATION.md)을 참고하세요.
-
-이 프로젝트는 AMD/Radeon도 지원하는 원본 [Veyra](https://github.com/Likely7/Veyra-NRVideo)를 기반으로 추가 최적화한 비공식 포크입니다. 원본 개발자와 관련 오픈 소스 기여자들의 저작권·라이선스·고지를 유지합니다.
+원본 [Veyra](https://github.com/Likely7/Veyra-NRVideo)를 기반으로 한 비공식 포크입니다. 원본 프로젝트와 각 구성 요소의 저작권 및 라이선스 고지를 함께 제공합니다.

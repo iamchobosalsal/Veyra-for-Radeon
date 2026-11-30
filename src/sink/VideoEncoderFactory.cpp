@@ -16,6 +16,7 @@ std::unique_ptr<VideoEncoder> openVideoEncoder(gfx::D3D12DeviceContext& ctx,gfx:
     detail.clear();
     const bool nvidia=ctx.adapter().isNvidia;
     EncoderConfig request=config;request.adapterVendorId=ctx.adapter().vendorId;
+    request.adapterLuid=ctx.adapter().luid;
     // HDR (HEVC Main10) has no Media Foundation representation: the MFT path is
     // 8-bit 4:2:0 only, so an HDR export without NVENC fails loudly instead of
     // writing a silently tone-mapped file.

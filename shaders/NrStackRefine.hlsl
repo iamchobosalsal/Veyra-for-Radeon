@@ -9,6 +9,7 @@ cbuffer ReconstructionPolicy : register(b0) {
     // changes without vetoing all spatial differences from the first layer.
     // Later recursive layers can retain the old guard.
     uint PreserveReconstruction;
+    float SourceToneWeight;
 };
 
 // Separable radius-32 Gaussian (sigma 12), in signed square-root RGB. Blurring
@@ -22,6 +23,64 @@ float3 perceptual(float3 v) { return sign(v)*sqrt(abs(v)); }
 float3 toLinear(float3 v) { return sign(v)*v*v; }
 float weight(int i) { return exp(-float(i*i)*(1.0/288.0)); }
 
+// Separate the broad shift common to neighbouring pixels from local model
+// detail. A source-colour range weight keeps sky from bleeding across a wire
+// or a face into its background. Work in approximately display-uniform RGB so
+// the treatment also applies in shadows, before the existing temporal filter.
+float3 retainSourceTone(int2 p, int2 extent, float3 source, float3 neural) {
+    if (all(source == neural)) return neural;
+    float3 reference = perceptual(source);
+    float3 model = perceptual(neural);
+    float3 sum = 0;
+    float mass = 0;
+    [unroll] for (int y = -1; y <= 1; ++y) {
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            int2 q = clamp(p + 3 * int2(x, y), int2(0, 0), extent - 1);
+            float3 before = perceptual(inputImage[q].rgb);
+            float3 after = perceptual(neuralImage[q].rgb);
+            if (!all(isfinite(before)) || !all(isfinite(after))) continue;
+            float3 distance = before - reference;
+            float spatial = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
+            float w = spatial / (1.0 + dot(distance, distance) / (.06 * .06));
+            sum += w * (after - before);
+            mass += w;
+        }
+    }
+    float3 broad = sum / max(mass, 1.0);
+    const float3 lumaWeights = float3(.2126, .7152, .0722);
+    float localLuma = dot(broad, lumaWeights);
+
+    // A uniform cast extends across a surface. A cheek highlight or the
+    // shadow under a brow often does not. Only cancel the part of the luma
+    // shift supported farther out, keeping the short colour filter above.
+    const int2 ring[8] = {
+        int2(21, 0), int2(-21, 0), int2(0, 21), int2(0, -21),
+        int2(15, 15), int2(-15, 15), int2(15, -15), int2(-15, -15)
+    };
+    float regionalSum = localLuma;
+    float regionalMass = 1.0;
+    [unroll] for (int i = 0; i < 8; ++i) {
+        // Reflect around the outermost texel so the ring does not collapse
+        // onto one edge pixel and bias fine alternating texture there.
+        int2 folded = abs(p + ring[i]);
+        int2 q = max(0, min(folded, 2 * (extent - 1) - folded));
+        float3 before = perceptual(inputImage[q].rgb);
+        float3 after = perceptual(neuralImage[q].rgb);
+        if (!all(isfinite(before)) || !all(isfinite(after))) continue;
+        float3 distance = before - reference;
+        float w = 1.0 / (1.0 + dot(distance, distance) / (.12 * .12));
+        regionalSum += w * dot(after - before, lumaWeights);
+        regionalMass += w;
+    }
+    float commonLuma = clamp(regionalSum / regionalMass, min(localLuma, 0), max(localLuma, 0));
+    float lumaCorrection = lerp(localLuma, commonLuma, .8);
+    float3 correction = SourceToneWeight * (.75 * lumaCorrection + .90 * (broad - localLuma));
+    float3 delta = model - reference;
+    // A broad change on the neighbourhood cannot push a channel past its
+    // current source value or add a halo to an unchanged local feature.
+    return toLinear(model - clamp(correction, min(delta, 0), max(delta, 0)));
+}
+
 [numthreads(16,16,1)]
 void main(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID,
           uint3 tid:SV_GroupThreadID,uint index:SV_GroupIndex) {
@@ -32,7 +91,14 @@ void main(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID,
         if(id.x>=w||id.y>=h)return;
         const float4 source=inputImage[id.xy];
         const float3 reconstruction=neuralImage[id.xy].rgb;
-        refinedImage[id.xy]=all(isfinite(reconstruction))?float4(reconstruction,source.a):source;
+        if (!all(isfinite(reconstruction))) {
+            refinedImage[id.xy] = source;
+            return;
+        }
+        float3 rgb = reconstruction;
+        if (SourceToneWeight > 0 && all(isfinite(source.rgb)))
+            rgb = retainSourceTone(int2(id.xy), int2(w,h), source.rgb, reconstruction);
+        refinedImage[id.xy] = float4(rgb,source.a);
         return;
     }
     float norm=0;

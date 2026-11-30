@@ -62,6 +62,9 @@ struct EncoderConfig {
     // inside the playback loop and keeps this short so a slow GPU cannot
     // stall playback behind the recorder.
     uint32_t drainTimeoutMs=10000;
+    // DXGI adapter rendering the frames. Used to distinguish multiple GPUs
+    // whose Media Foundation encoders have the same vendor and friendly name.
+    uint64_t adapterLuid=0;
 };
 
 class VideoEncoder {

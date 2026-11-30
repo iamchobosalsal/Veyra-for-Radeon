@@ -22,7 +22,7 @@ int main(int argc,char** argv){try{
             std::copy(rgb.begin(),rgb.end(),p);p[3]=.375f;
         }return data;
     };
-    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false){
+    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false,float sourceToneWeight=0){
         uploadInput.write(a.data());uploadNeural.write(b.data());host.begin();
         states.transition(host.list.Get(),input.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadInput.copy(host.list.Get(),input.Get(),true);
         states.transition(host.list.Get(),neural.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadNeural.copy(host.list.Get(),neural.Get(),true);
@@ -30,6 +30,7 @@ int main(int argc,char** argv){try{
         states.transition(host.list.Get(),neural.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         std::array<float,8> policy{};const uint32_t preserve=preserveReconstruction?1u:0u;memcpy(policy.data(),&preserve,sizeof(preserve));
+        policy[1]=sourceToneWeight;
         pass.bind(host.list.Get(),policy.data(),gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
         host.list->Dispatch((w+15)/16,(h+15)/16,1);states.uavBarrier(host.list.Get(),output.Get());
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);read.copy(host.list.Get(),output.Get(),false);host.complete();
@@ -95,6 +96,40 @@ int main(int argc,char** argv){try{
     const auto guarded=run(detail,corrupt,true);
     for(unsigned c=0;c<4;++c)require(guarded[(7*w+5)*4+c]==detail[(7*w+5)*4+c],"invalid neural sample was not replaced by source");
     std::cout<<"PASS two-layer surface detail retained and invalid neural samples contained\n";
+    const auto sky=image([](unsigned,unsigned){return std::array{.12f,.18f,.30f};});
+    const auto washed=image([](unsigned,unsigned){return std::array{.16f,.17f,.18f};});
+    const auto restored=run(sky,washed,true,1);
+    for(size_t i=0;i<restored.size();i+=4){
+        const float blueSpread=std::sqrt(restored[i+2])-std::sqrt(restored[i]);
+        require(blueSpread>.85f*(std::sqrt(.30f)-std::sqrt(.12f)),"broad blue sky lost chroma");
+    }
+    const auto shaded=image([](unsigned x,unsigned y){
+        const float v=.25f+((x+y)%2?.015f:-.015f);
+        return std::array{v*v,v*v,v*v};
+    });
+    const auto shadowDetail=run(flat,shaded,true,1);
+    const size_t center=(w*20+20)*4;
+    const float dark=std::sqrt(shadowDetail[center]),light=std::sqrt(shadowDetail[center+4]);
+    require((dark+light)*.5f>.35f&&std::abs(light-dark-.030f)<.0001f,
+            "shadow tone or fine model detail lost");
+    require(run(sky,sky,true,1)==sky,"source-tone policy changed identity");
+    std::cout<<"PASS broad SDR colour and shadow tone retained with fine model detail\n";
+    // A cheek highlight and a nearby soft crease sit on the same lighting
+    // offset. Preserve both local changes while correcting the common offset.
+    const auto shaped = image([](unsigned x, unsigned y) {
+        const auto lobe = [=](float centerX) {
+            float dx = float(x) - centerX, dy = float(y) - 55.f;
+            return std::exp(-(dx*dx + dy*dy) / (2.f*7.f*7.f));
+        };
+        float v = .42f + .06f * (lobe(56.f) - lobe(108.f));
+        return std::array{v*v, v*v, v*v};
+    });
+    const auto portrait = run(flat, shaped, true, 1);
+    const auto level = [&](unsigned x) { return std::sqrt(portrait[(55*w+x)*4]); };
+    require(std::abs(level(16) - .405f) < .001f, "uniform lighting cast on a local surface");
+    require(level(56) - level(16) > .036f && level(16) - level(108) > .036f,
+            "source-tone correction flattened a model highlight or crease");
+    std::cout<<"PASS local SDR highlights and creases survive broad colour correction\n";
     // Fourfold contrast is an adversarial reconstruction, unlike the modest
     // aligned enhancement below. Bound it instead of requiring all new detail
     // to be removed: retain >=80% of existing contrast and reject >=5/6 of
