@@ -2384,7 +2384,7 @@ bool EnhanceGraph::createViews()
         stagedSrv(refine?layer->residual():layer->finalRgba(),DXGI_FORMAT_R16G16B16A16_FLOAT,residualPass_,3*k+2);
         layer->stackStabilised=refine&&!desc_.stillImage&&!layer->temporalEnabled;
         auto* first=nrInstances_.front().get();
-        layer->stackSourceAnchored=layer->stackStabilised&&layerIndex==1&&nrInstances_.size()==2&&
+        layer->stackSourceAnchored=layer->stackStabilised&&layerIndex==1&&
             !desc_.hdrWorking()&&!desc_.splitNrAcrossSr()&&interNrPasses_[layerIndex].empty()&&
             desc_.interNrProtectionTarget()!=layerIndex&&!layer->protection.enabled&&!first->protection.enabled&&
             !first->temporalEnabled&&first->width()==layer->width()&&first->height()==layer->height()&&
@@ -4010,8 +4010,7 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                 }
                 tracker_.transition(list,layer->finalRgba(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 if(layerIndex>0){
-                    // The source-anchored two-layer path keeps the learned
-                    // reconstruction. Other layouts retain their spatial guard.
+                    // Keep the reconstruction of the first pair when another layer follows.
                     auto* refined=layer->stackStabilised?layer->stackTemporal().raw():layer->residual();
                     tracker_.transition(list,refined,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     float toneWeight=0;
@@ -4024,7 +4023,10 @@ bool EnhanceGraph::process(const AVFrame* frame, double ptsMs, bool reset, Frame
                                 first.residualSettings.total,layer->residualSettings.total}),0.f,1.f);
                         }
                     }
-                    const float policy[8]={std::bit_cast<float>(unsigned(layer->stackSourceAnchored)),toneWeight};
+                    const bool limitHighlights = layerIndex >= 2 && !desc_.hdrWorking() &&
+                        layer->model.style == 0 && !layer->residualSettings.correction.enabled;
+                    const float policy[8]={uintBits(unsigned(layer->stackSourceAnchored)),toneWeight,
+                        uintBits(unsigned(limitHighlights))};
                     nrStackRefinePass_.bind(list,policy,gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)).ptr,
                         gpuHandleOf(nrStackRefinePass_,3*UINT(layerIndex)+2).ptr);
                     list->Dispatch((nrW+15)/16,(nrH+15)/16,1);
@@ -4607,7 +4609,7 @@ bool EnhanceGraph::applySettings(const engine::EnhancementSettings& s){
             // Enabling protection can change the clean-source anchor selected
             // in createViews. Rebuild before publishing any live parameters.
             const auto& protection=i<nextNr.nrLayersProtection.size()?nextNr.nrLayersProtection[i]:s.protection;
-            if(lmxxfNr_&&nrInstances_.size()==2&&protection.enabled!=nrInstances_[i]->protection.enabled)return false;
+            if(lmxxfNr_&&nrInstances_.size()>=2&&i<2&&protection.enabled!=nrInstances_[i]->protection.enabled)return false;
             const auto tier=i<nextNr.nrLayersAntiFlicker.size()?nextNr.nrLayersAntiFlicker[i]:nextNr.nrAntiFlicker;
             const auto previousTier=i<desc_.nrLayersAntiFlicker.size()?desc_.nrLayersAntiFlicker[i]:desc_.nrAntiFlicker;
             if(temporal&&tier!=previousTier)return false;

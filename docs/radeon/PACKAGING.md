@@ -1,6 +1,6 @@
 # Radeon release preparation
 
-Current target: `v1.0.2`, numeric package version `1.0.2`. This manual prerelease carries adapter-specific recording, the Radeon default colour look and the two-layer NR and RIFE refinements. It includes both the open FSR 3 implementation and RIFE 2X as alternative selectable FG backends. Small and Original NR models and shared assets are included through the pinned upstream-archive manifest described in [NR_BUNDLE_PROVENANCE.md](NR_BUNDLE_PROVENANCE.md). FSR 4 ML components remain excluded.
+Current target: `v1.0.3`, numeric package version `1.0.3`. This manual prerelease carries the Radeon SDR NR texture and three-layer highlight refinements. It includes both the open FSR 3 implementation and RIFE 2X as alternative selectable FG backends. Small and Original NR models and shared assets are included through the pinned upstream-archive manifest described in [NR_BUNDLE_PROVENANCE.md](NR_BUNDLE_PROVENANCE.md). FSR 4 ML components remain excluded.
 
 The helper does not publish, generate signing keys, modify an installation, or establish redistribution rights. Its checks prevent accidentally signing a donor package, upstream update, or personal runtime directory.
 
@@ -23,7 +23,7 @@ preview preparation, pass `--shader-compiler` with the current Windows SDK's
 `Redist/D3D/x64/d3dcompiler_47.dll`. The preparation command performs a cold CPU
 compile and records the selected library hash before accepting the package.
 Keep the model's shader cache empty for the first actual GPU integration check.
-The 1.0.2 package uses the same Microsoft-signed SDK compiler validated locally;
+The 1.0.3 package uses the same Microsoft-signed SDK compiler validated locally;
 retain [its redistribution notice](../../licenses/MICROSOFT-D3DCOMPILER-REDISTRIBUTION.md)
 and record its exact hash in the distribution audit. Do not copy a system driver
 or an older Qt-donor compiler in its place.
@@ -93,12 +93,12 @@ records. Preserve all notices and the declared upstream NR assets; do not includ
 `ColorApply` remains unchanged from the prior Radeon source baseline.
 
 ```powershell
-python scripts/radeon/package_release.py wrap --stage STAGE_FULL --build MATCHED_BUILD --version 1.0.2 --source SOURCE.zip --output OUTPUT --manual-prerelease
-python scripts/radeon/package_release.py inspect --bundle OUTPUT/Veyra-Radeon-1.0.2-AMD-win64-portable.zip --version 1.0.2 --source SOURCE.zip --manual-prerelease
+python scripts/radeon/package_release.py wrap --stage STAGE_FULL --build MATCHED_BUILD --version 1.0.3 --source SOURCE.zip --output OUTPUT --manual-prerelease
+python scripts/radeon/package_release.py inspect --bundle OUTPUT/Veyra-Radeon-1.0.3-AMD-win64-portable.zip --version 1.0.3 --source SOURCE.zip --manual-prerelease
 ```
 
-Publish as the GitHub **pre-release** `v1.0.2`. Install separately
-from the old Core preview; numeric layout is `versions/1.0.2/`. The `v1.0.2` tag does not enable the stable updater. Packaging tests and real GPU validation are
+Publish as the GitHub **pre-release** `v1.0.3`. Install separately
+from the old Core preview; numeric layout is `versions/1.0.3/`. The `v1.0.3` tag does not enable the stable updater. Packaging tests and real GPU validation are
 separate requirements; no successful integration-test result is implied by this
 document or by the completed SDK library build.
 

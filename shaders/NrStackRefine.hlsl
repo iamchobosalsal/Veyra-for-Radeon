@@ -1,5 +1,5 @@
-// Preserve the second layer's learned reconstruction; later recursive layers
-// can use the legacy spatial confidence guard. Layer 1 bypasses this pass.
+// Keep the first pair's learned reconstruction and filter recursive changes
+// against each subsequent layer's input. Layer 1 bypasses this pass.
 Texture2D<float4> inputImage : register(t0);
 Texture2D<float4> neuralImage : register(t1);
 RWTexture2D<float4> refinedImage : register(u0);
@@ -7,9 +7,9 @@ cbuffer ReconstructionPolicy : register(b0) {
     // The two-layer path keeps the model's learned denoising, surface shading
     // and detail. The following motion-guided residual pass can stabilise those
     // changes without vetoing all spatial differences from the first layer.
-    // Later recursive layers can retain the old guard.
     uint PreserveReconstruction;
     float SourceToneWeight;
+    uint LimitHighlights;
 };
 
 // Separable radius-32 Gaussian (sigma 12), in signed square-root RGB. Blurring
@@ -22,6 +22,18 @@ groupshared float3 horizontal[1280];
 float3 perceptual(float3 v) { return sign(v)*sqrt(abs(v)); }
 float3 toLinear(float3 v) { return sign(v)*v*v; }
 float weight(int i) { return exp(-float(i*i)*(1.0/288.0)); }
+
+float3 surfaceLight(int2 position, int2 extent, float3 reference) {
+    int2 folded = abs(position);
+    int2 q = max(0, min(folded, 2 * (extent - 1) - folded));
+    float3 before = perceptual(inputImage[q].rgb);
+    float3 after = perceptual(neuralImage[q].rgb);
+    if (!all(isfinite(before)) || !all(isfinite(after))) return 0;
+    float3 distance = before - reference;
+    float w = 1.0 / (1.0 + dot(distance, distance) / (.12 * .12));
+    float y = dot(after - before, float3(.2126, .7152, .0722));
+    return float3(w * y, w, w * y * y);
+}
 
 // Separate the broad shift common to neighbouring pixels from local model
 // detail. A source-colour range weight keeps sky from bleeding across a wire
@@ -57,22 +69,28 @@ float3 retainSourceTone(int2 p, int2 extent, float3 source, float3 neural) {
         int2(21, 0), int2(-21, 0), int2(0, 21), int2(0, -21),
         int2(15, 15), int2(-15, 15), int2(15, -15), int2(-15, -15)
     };
-    float regionalSum = localLuma;
-    float regionalMass = 1.0;
+    float2 nearRing = float2(localLuma, 1.0);
+    float3 farRing = 0;
     [unroll] for (int i = 0; i < 8; ++i) {
         // Reflect around the outermost texel so the ring does not collapse
         // onto one edge pixel and bias fine alternating texture there.
-        int2 folded = abs(p + ring[i]);
-        int2 q = max(0, min(folded, 2 * (extent - 1) - folded));
-        float3 before = perceptual(inputImage[q].rgb);
-        float3 after = perceptual(neuralImage[q].rgb);
-        if (!all(isfinite(before)) || !all(isfinite(after))) continue;
-        float3 distance = before - reference;
-        float w = 1.0 / (1.0 + dot(distance, distance) / (.12 * .12));
-        regionalSum += w * dot(after - before, lumaWeights);
-        regionalMass += w;
+        nearRing += surfaceLight(p + ring[i], extent, reference).xy;
+        farRing += surfaceLight(p + 2 * ring[i], extent, reference);
     }
-    float commonLuma = clamp(regionalSum / regionalMass, min(localLuma, 0), max(localLuma, 0));
+    float nearLuma = nearRing.x / nearRing.y;
+    float farLuma = farRing.x / max(farRing.y, 1e-5);
+    float commonLuma = clamp(nearLuma, min(localLuma, 0), max(localLuma, 0));
+    // A wide highlight on a cheek or shoulder can fill the inner ring. Keep
+    // its falloff only when both rings see a consistent change on this surface.
+    float inward = localLuma - nearLuma;
+    float outward = nearLuma - farLuma;
+    float falloff = smoothstep(.001, .008, min(abs(inward), sign(inward)*outward));
+    float scatter = sqrt(max(0, farRing.z / max(farRing.y, 1e-5) - farLuma * farLuma));
+    // A distant, small face often shares its outer ring with hair or scenery.
+    // Inconsistent outer samples cannot establish a broad illumination level.
+    float coherence = abs(outward) / (abs(outward) + scatter + .001);
+    float wideCommon = clamp(farLuma, min(commonLuma, 0), max(commonLuma, 0));
+    commonLuma = lerp(commonLuma, wideCommon, .65 * falloff * coherence * smoothstep(3, 6, farRing.y));
     float lumaCorrection = lerp(localLuma, commonLuma, .8);
     float3 correction = SourceToneWeight * (.75 * lumaCorrection + .90 * (broad - localLuma));
     float3 delta = model - reference;
@@ -179,9 +197,23 @@ void main(uint3 id:SV_DispatchThreadID,uint3 group:SV_GroupID,
         confidence+=deltaTile[(tid.y+y)*18+tid.x+x].z*(wx*wy/16.0);
     }
     float4 source=inputImage[id.xy];
-    float3 rawChange=perceptual(neuralImage[id.xy].rgb)-perceptual(source.rgb);
+    float3 original=perceptual(source.rgb);
+    float3 rawChange=perceptual(neuralImage[id.xy].rgb)-original;
+    float3 broad=change;
     change+=confidence*(rawChange-change);
+    if (LimitHighlights != 0) {
+        // A later model can brighten a whole cheek or a fold that already
+        // catches light. Limit the positive low-frequency addition in
+        // perceptual light, retaining the existing highlight and fine detail.
+        const float3 luma=float3(.2126,.7152,.0722);
+        float lift=dot(change,luma);
+        float broadLift=dot(broad,luma);
+        float shoulder=smoothstep(.18,.48,dot(original,luma)+max(lift,0));
+        float excess=min(max(broadLift-.004,0),max(lift,0));
+        float3 positive=max(change,0);
+        change-=positive*(.88*shoulder*excess/max(dot(positive,luma),1e-6));
+    }
     // Exact whole-image identity, including signed HDR and thin lines.
     if(all(change==0)){refinedImage[id.xy]=source;return;}
-    refinedImage[id.xy]=float4(toLinear(perceptual(source.rgb)+change),source.a);
+    refinedImage[id.xy]=float4(toLinear(original+change),source.a);
 }

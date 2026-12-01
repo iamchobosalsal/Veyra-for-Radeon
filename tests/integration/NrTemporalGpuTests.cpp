@@ -291,6 +291,37 @@ int main() {
         detailExact&=outputRed[y*width+x]==.5625f+((x+y)%2?-rawChecker:rawChecker);
     check("adaptive persistent fine detail preserved exactly",detailExact);
     rawChecker=0;
+    // Two-pixel bands look identical in any single frame. A sign reversal on
+    // the same surface should settle, while a moving, persistent band should
+    // retain its amplitude when sampled at the corresponding surface location.
+    int phase=0;
+    sampleOverride=[&](ID3D12Resource* texture,unsigned x,unsigned,unsigned,float value){
+        if(texture!=pass.raw())return value;
+        return .5625f+(((int(x)-phase)&2)?-.03125f:.03125f);
+    };
+    float detailMin=1,detailMax=0;
+    for(int i=0;i<32;++i){
+        phase=2*(i%2);
+        float value=run(0,i==0,33.3333);
+        if(i>=16){detailMin=std::min(detailMin,value);detailMax=std::max(detailMax,value);}
+    }
+    std::cout<<"adaptive alternating detail range="<<detailMax-detailMin<<'\n';
+    check("adaptive alternating fine bands calm on a stable surface",detailMax-detailMin<.010f);
+    phase=0;run(0,true,33.3333);
+    sampleOverride=[&](ID3D12Resource* texture,unsigned x,unsigned,unsigned c,float value){
+        if(texture==motion.Get())return c==0?-1.f:0.f;
+        if(texture==pass.raw())return .5625f+(((int(x)-phase)&2)?-.03125f:.03125f);
+        return value;
+    };
+    fill(motion.Get(),0,true);
+    float trackingError=0;
+    for(phase=1;phase<=5;++phase){
+        float value=run(0,false,33.3333);
+        float expected=.5625f+(((8-phase)&2)?-.03125f:.03125f);
+        trackingError=std::max(trackingError,std::abs(value-expected));
+    }
+    check("adaptive translated fine bands retain contrast",trackingError<.001f);
+    sampleOverride={};fill(motion.Get(),0,true);
     // At a source boundary a valid centre can accumulate even when a neighbour
     // reprojects outside the image. No other surface contributes a history tap.
     fill(motion.Get(),0,true);run(.53f,true,33.3333);

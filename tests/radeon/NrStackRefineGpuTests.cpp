@@ -22,7 +22,7 @@ int main(int argc,char** argv){try{
             std::copy(rgb.begin(),rgb.end(),p);p[3]=.375f;
         }return data;
     };
-    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false,float sourceToneWeight=0){
+    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false,float sourceToneWeight=0,bool limitHighlights=false){
         uploadInput.write(a.data());uploadNeural.write(b.data());host.begin();
         states.transition(host.list.Get(),input.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadInput.copy(host.list.Get(),input.Get(),true);
         states.transition(host.list.Get(),neural.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadNeural.copy(host.list.Get(),neural.Get(),true);
@@ -31,6 +31,8 @@ int main(int argc,char** argv){try{
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         std::array<float,8> policy{};const uint32_t preserve=preserveReconstruction?1u:0u;memcpy(policy.data(),&preserve,sizeof(preserve));
         policy[1]=sourceToneWeight;
+        const uint32_t limit=limitHighlights?1u:0u;
+        memcpy(&policy[2],&limit,sizeof(limit));
         pass.bind(host.list.Get(),policy.data(),gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
         host.list->Dispatch((w+15)/16,(h+15)/16,1);states.uavBarrier(host.list.Get(),output.Get());
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);read.copy(host.list.Get(),output.Get(),false);host.complete();
@@ -84,6 +86,23 @@ int main(int argc,char** argv){try{
     // survive; temporal filtering later decides whether a change is stable.
     const auto richer=image([](unsigned x,unsigned){float v=.6f+.035f*std::sin(x*6.28318530718f/16);return std::array{v*v,v*v,v*v};});
     const auto originalSurface=image([](unsigned x,unsigned){float v=.4f+.025f*std::sin(x*6.28318530718f/16);return std::array{v*v,v*v,v*v};});
+    // A later pass adds the same broad shine to a textured surface. It must
+    // still contribute locally supported detail without clipping original light.
+    const auto repeated=run(originalSurface,richer,false,0,true);
+    const auto legacy=run(originalSurface,richer);
+    float shine=0,unlimited=0,texture=0,legacyTexture=0;
+    for(unsigned x=40;x<136;++x){
+        const unsigned i=((h/2)*w+x)*4;
+        const float wave=std::sin(x*6.28318530718f/16);
+        const float next=std::sqrt(repeated[i]),old=std::sqrt(legacy[i]);
+        shine+=next-std::sqrt(originalSurface[i]);unlimited+=old-std::sqrt(originalSurface[i]);
+        texture+=next*wave;legacyTexture+=old*wave;
+    }
+    require(shine>0 && shine<.30f*unlimited,"recursive broad shine survived on the midtones");
+    require(texture>.90f*legacyTexture,"recursive highlight control erased fabric texture");
+    require(run(richer,originalSurface,false,0,true)==run(richer,originalSurface),"recursive highlight control changed negative shading");
+    require(run(identity,identity,false,0,true)==identity,"existing highlights or dark marks changed");
+    std::cout<<"PASS repeated broad highlights bounded with source detail and dark shading retained\n";
     const auto richerResult=run(originalSurface,richer,true);
     double requestedEnergy=0,publishedEnergy=0;
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
@@ -130,6 +149,16 @@ int main(int argc,char** argv){try{
     require(level(56) - level(16) > .036f && level(16) - level(108) > .036f,
             "source-tone correction flattened a model highlight or crease");
     std::cout<<"PASS local SDR highlights and creases survive broad colour correction\n";
+    const auto shoulder=image([](unsigned x,unsigned y){
+        float dx=float(x)-94.f,dy=float(y)-56.f;
+        float v=.42f+.065f*std::exp(-(dx*dx+dy*dy)/(2.f*20.f*20.f));
+        return std::array{v*v,v*v,v*v};
+    });
+    const auto shoulderLight=run(flat,shoulder,true,1);
+    const float shoulderContrast=std::sqrt(shoulderLight[(56*w+94)*4])
+                                -std::sqrt(shoulderLight[(56*w+15)*4]);
+    require(shoulderContrast>.038f,"broad surface highlight flattened with ambient cast");
+    std::cout<<"PASS broad SDR surface highlight contrast="<<shoulderContrast<<'\n';
     // Fourfold contrast is an adversarial reconstruction, unlike the modest
     // aligned enhancement below. Bound it instead of requiring all new detail
     // to be removed: retain >=80% of existing contrast and reject >=5/6 of

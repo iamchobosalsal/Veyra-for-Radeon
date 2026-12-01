@@ -113,6 +113,13 @@ bool GatherHistory(float2 previous,float3 color,out float4 result){
     result/=mass;
     return true;
 }
+// History alpha on the source-anchored SDR route carries the previous observed
+// luma detail. Zero is still invalid. Square-root coding keeps dark skin detail
+// above the half-float spacing around the validity offset.
+static const float3 LumaWeights = float3(.2126, .7152, .0722);
+float EncodeDetail(float v) { return 2 + sign(v) * sqrt(saturate(abs(v))); }
+float DecodeDetail(float a) { float v = a - 2; return v * abs(v); }
+
 // AMD motion history is attached to an observed source surface, not merely to
 // a bilinear colour mixture. Validate the four history taps separately: a
 // fractional vector on a silhouette must not import the adjacent surface's
@@ -129,7 +136,7 @@ bool GatherSourceHistory(float2 previous,float3 color,out float4 result,out floa
         if(!all(isfinite(guide))||!all(isfinite(history))||guide.a<.999||history.a<.999)continue;
         float3 delta=abs(color-guide.rgb);
         w*=1-smoothstep(.008,.04,max(delta.r,max(delta.g,delta.b)));
-        result+=w*history;mass+=w;
+        result+=w*float4(history.rgb,DecodeDetail(history.a));mass+=w;
     }
     if(mass<=.001)return false;
     result/=mass;return true;
@@ -137,7 +144,18 @@ bool GatherSourceHistory(float2 previous,float3 color,out float4 result,out floa
 groupshared float4 TileResidual[100];
 groupshared float4 TilePosition[100];
 groupshared float TileError[100];
+groupshared float DetailTile[144];
 [numthreads(8,8,1)]void main(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,uint lane:SV_GroupIndex){
+    const bool adaptive=reserved.y>0.5;
+    if(adaptive){
+        // A two-texel radius at the model resolution also covers small features
+        // between adjacent 4K output pixels. Only the model correction is split.
+        for(uint i=lane;i<144;i+=64){
+            int2 n=clamp(int2(id.xy)-int2(local.xy)+int2(i%12,i/12)-2,0,int2(Size)-1);
+            float observed=dot(Raw[n].rgb-Base[n].rgb,LumaWeights);
+            DetailTile[i]=isfinite(observed)?observed:0;
+        }
+    }
     // The 8x8 output tile shares a one-pixel halo. Each observation is computed
     // once instead of nine times; thresholds and accumulation order stay intact.
     if(HistoryWeight>0){
@@ -158,6 +176,13 @@ groupshared float TileError[100];
     }
     GroupMemoryBarrierWithGroupSync();
     int2 p=id.xy;if(any(id.xy>=Size))return;
+    float observedDetail=0;
+    if(adaptive){
+        uint c=(local.y+2)*12+local.x+2;
+        float broad=(4*DetailTile[c]+2*(DetailTile[c-2]+DetailTile[c+2]+DetailTile[c-24]+DetailTile[c+24])
+                    +DetailTile[c-26]+DetailTile[c-22]+DetailTile[c+22]+DetailTile[c+26])/16;
+        observedDetail=DetailTile[c]-broad;
+    }
     float4 base=Base[p],raw=Raw[p];bool finite=all(isfinite(base))&&all(isfinite(raw));
     NextGuide[p]=all(isfinite(base))?float4(Guide(base.rgb),1):0;
     if(!finite){NextHistory[p]=0;Output[p]=all(isfinite(base))?base:float4(0,0,0,1);return;}
@@ -169,7 +194,7 @@ groupshared float TileError[100];
     // motion or invalid cadence. Seed only its bounded residual; do not round
     // a signed/HDR raw value through Base + (Raw - Base) when no history is used.
     if(reserved.x>0.5&&HistoryWeight<=0){
-        NextHistory[p]=float4(clamp(raw.rgb-base.rgb,-65504,65504),1);
+        NextHistory[p]=float4(clamp(raw.rgb-base.rgb,-65504,65504),adaptive?EncodeDetail(observedDetail):1);
         Output[p]=raw;
         return;
     }
@@ -207,7 +232,6 @@ groupshared float TileError[100];
     uint center=(local.y+1)*10+local.x+1;
     if(observesCorrection&&HistoryWeight>0&&TilePosition[center].z>0){
         previous=TilePosition[center].xy;
-        const bool adaptive=reserved.y>0.5;
         float error=0,maximumError=0,accepted=0;bool valid=true;float3 lo=current,hi=current;
         [unroll]for(int y=-1;y<=1;++y)[unroll]for(int x=-1;x<=1;++x){
             int2 n=p+int2(x,y);uint tap=center+y*10+x;
@@ -238,9 +262,19 @@ groupshared float TileError[100];
             error+=e/9;maximumError=max(maximumError,e);lo=min(lo,residualN);hi=max(hi,residualN);
         }
         float q=(1-smoothstep(.008,.04,error))*(1-smoothstep(.025,.10,maximumError));
+        // At the bottom of the SDR range even different surfaces may share
+        // a quantized guide. Keep tighter matching and less luma history there.
+        float sourceLuma=dot(base.rgb,LumaWeights);
+        float guideConfidence=smoothstep(.005,.024,sourceLuma);
         if(adaptive){
             const float centerError=TileError[center];
-            q*=smoothstep(1,5,accepted)*(1-smoothstep(.008,.04,centerError));
+            float strict=q*smoothstep(1,5,accepted)*(1-smoothstep(.008,.04,centerError));
+            // The individual history taps below still have to match the source
+            // colour. A textured patch moving a fraction of a pixel need not
+            // match the bilinear guide as closely as a flat patch at rest.
+            q=smoothstep(1,4,accepted)*(1-smoothstep(.010,.055,centerError))
+              *(1-smoothstep(.012,.05,error))*(1-smoothstep(.030,.10,maximumError));
+            q=lerp(strict,q,guideConfidence);
             valid=TileResidual[center].a>0;
         }
         // Route 1 (static): accumulate only where the patch is essentially
@@ -252,7 +286,7 @@ groupshared float TileError[100];
             if(adaptive){float mass;historyValid=GatherSourceHistory(previous,Guide(base.rgb),old,mass);q*=mass;}
             else if(Route==4)historyValid=GatherHistory(previous,Guide(base.rgb),old);
             else old=Bilinear(History,previous);
-            if(historyValid&&all(isfinite(old))&&old.a>=.999){
+            if(historyValid&&all(isfinite(old))&&(adaptive||old.a>=.999)){
                 float3 margin=.02+q*abs(old.rgb);
                 float3 safe=clamp(old.rgb,lo-margin,hi+margin);
                 if(Route==3){
@@ -271,7 +305,35 @@ groupshared float TileError[100];
                         float update=(1-HistoryWeight*q)*support;
                         result=lerp(safe,current,update);
                     }
-                }else result=lerp(current,safe,HistoryWeight*q);
+                }else{
+                    float memory=HistoryWeight*q;
+                    result=lerp(current,safe,memory);
+                    if(adaptive&&any(old.rgb!=current)){
+                        // A recurring highlight or crease keeps its full contrast.
+                        // Only reduce the current contribution that the preceding
+                        // observation on this same surface does not corroborate.
+                        // A 16-bit history sample close to the encoded observation
+                        // represents the same detail, including on a stopped frame.
+                        float tolerance=.004*sqrt(abs(observedDetail))+.000004;
+                        float common=min(abs(observedDetail),max(sign(observedDetail)*old.a,0));
+                        float unsupported=max(abs(observedDetail)-common-tolerance,0);
+                        float trust=.8*HistoryWeight*sqrt(q);
+                        float agreement=common/max(max(abs(observedDetail),abs(old.a)),.0001);
+                        float currentY=dot(current,LumaWeights);
+                        // Confine the extra luma history to observations on
+                        // the current surface. New lighting responds immediately
+                        // outside this envelope, even with a good motion vector.
+                        float unit=.001+.004*sqrt(saturate(sourceLuma));
+                        float pastY=clamp(dot(safe,LumaWeights),dot(lo,LumaWeights)-unit,dot(hi,LumaWeights)+unit);
+                        float extraMemory=(1-memory)*trust*(1-.65*agreement)*guideConfidence;
+                        result+=(pastY-currentY)*extraMemory;
+                        result-=sign(observedDetail)*unsupported*((1-memory-extraMemory)*trust);
+                        // Restore texture lost in that blend only up to the
+                        // measured contrast that both source-aligned frames show.
+                        float lost=sign(observedDetail)*dot(current-result,LumaWeights);
+                        result+=sign(observedDetail)*clamp(lost,0,common)*(.18*agreement*sqrt(q)*guideConfidence);
+                    }
+                }
             }
         }
     }
@@ -289,7 +351,8 @@ groupshared float TileError[100];
             HueProtection+ChromaProtection+HighlightProtection+LocalCompression+NeutralProtection+ColorRetention+LuminanceRetention+ShadowProtection>0);
         resolved=composited-detail;
     }
-    NextHistory[p]=float4(clamp(resolved-base.rgb,-65504,65504),Route==3?1+support:1);
+    float historyAlpha=adaptive?EncodeDetail(observedDetail):(Route==3?1+support:1);
+    NextHistory[p]=float4(clamp(resolved-base.rgb,-65504,65504),historyAlpha);
     // Preserve signed wide-gamut/HDR working components (no SDR saturate).
     Output[p]=float4(clamp(composited,-65504,65504),raw.a);
 }

@@ -3,7 +3,10 @@
 #include "veyra/engine/PresetLibrary.h"
 #include "veyra/pipeline/FramePacket.h"
 inline int matchedMain(int argc,wchar_t** argv) {
-    require(argc==11,"--matched profile source4k.nv12 output frames x y width height runtimeRoot dumpEvery");
+    require(argc==11||argc==12,"--matched profile source4k.nv12 output frames x y width height runtimeRoot dumpEvery [publishedPrefixLayers]");
+    const bool publishedOnly=argc==12;
+    const unsigned prefix=publishedOnly?std::stoul(argv[11]):2;
+    require(prefix>0&&prefix<=engine::kMaxNrInstances,"unsupported NR prefix");
     const auto profile=std::filesystem::absolute(argv[1]),input=std::filesystem::absolute(argv[2]),out=std::filesystem::absolute(argv[3]);
     const unsigned frames=std::stoul(argv[4]),every=std::stoul(argv[10]);
     constexpr unsigned w=3840,h=2160;
@@ -14,7 +17,16 @@ inline int matchedMain(int argc,wchar_t** argv) {
     require(!std::filesystem::exists(out),"refusing to reuse replay output");std::filesystem::create_directories(out);
     engine::EnhancementSettings settings;auto session=engine::ChainSession::initial(settings);
     engine::ChainSessionStore store(profile/L"chain-session.v1");require(store.load(session),"saved chain load failed");
-    const auto& configuration=session.configurations[size_t(session.active)];configuration.apply(settings);
+    auto& configuration=session.configurations[size_t(session.active)];
+    if(publishedOnly){
+        unsigned active=0;
+        for(unsigned i=0;i<configuration.chain.nodeCount;++i){
+            auto& node=configuration.chain.nodes[i];
+            if(node.type==engine::EffectType::NrEnhance&&node.enabled&&++active>prefix)node.enabled=false;
+        }
+        require(active>=prefix,"saved chain has too few enabled NR layers");
+    }
+    configuration.apply(settings);
     require(settings.validate().empty(),"saved settings invalid");
     // Round-trip receipt is written only to this diagnostic directory.
     engine::ChainSessionStore receipt(out/L"loaded-session");require(receipt.save(session),"settings receipt failed");
@@ -28,9 +40,13 @@ inline int matchedMain(int argc,wchar_t** argv) {
     desc.rgbInput=false;desc.hdrInput=false;desc.hdrOutput=false;
     require(desc.fixedExecutionPlanError.empty(),"saved chain execution plan failed");
     const unsigned layers=unsigned(desc.nrLayersModel.size());
-    require(layers==2&&desc.enableNr&&!desc.enableSr&&desc.enableFg&&desc.fgMultiplier==2&&desc.nrHoldStrength==.8f,"frozen baseline stage mismatch");
-    require(!desc.color.enabled&&!desc.convertVideoHdr()&&!desc.nrLayersTemporal[0]&&!desc.nrLayersTemporal[1],"frozen baseline effect mismatch");
-    require(desc.flowWidth==1920&&desc.flowHeight==1080&&desc.workWidth==w&&desc.workHeight==h,"frozen resolution mismatch");
+    require(layers==prefix&&desc.enableNr&&desc.enableFg&&desc.fgMultiplier==2,"saved NR and FG stages mismatch");
+    require(!desc.convertVideoHdr()&&desc.workWidth==w&&desc.workHeight==h,"saved SDR output mismatch");
+    if(!publishedOnly){
+        require(!desc.enableSr&&desc.nrHoldStrength==.8f,"frozen baseline stage mismatch");
+        require(!desc.color.enabled&&!desc.nrLayersTemporal[0]&&!desc.nrLayersTemporal[1],"frozen baseline effect mismatch");
+        require(desc.flowWidth==1920&&desc.flowHeight==1080,"frozen flow resolution mismatch");
+    }
     Logger::instance().openFile((out/L"engine.log").wstring());Logger::instance().setConsoleEnabled(false);
     wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);pipeline::amdhip::setPreflightExecutable(exe);gfx::requestGpuPriority(gfx::GpuPriority::Normal);
     gfx::D3D12DeviceContext ctx;gfx::CommandSlotRing ring;Status status=Status::Ok;gfx::DeviceContextDesc device;
@@ -53,7 +69,7 @@ inline int matchedMain(int argc,wchar_t** argv) {
             const bool generated=item.kind==pipeline::FrameKind::Generated;if(generated)++generatedCount;else ++realCount;
             if(f%every==0){const auto name=generated?"generated":"real";dump(ctx,ring,graph,item.lease->texture.Get(),out/(prefix+"-"+name+".rgba8"),crop);}
         }
-        if(f%every==0){
+        if(!publishedOnly&&f%every==0){
             dump(ctx,ring,graph,graph.diagnosticNrBase(),out/(prefix+"-base.rgba16f"),crop);
             for(unsigned i=0;i<layers;++i){const auto n=std::to_string(i+1);
                 dump(ctx,ring,graph,graph.diagnosticNrLayerInput(i),out/(prefix+"-input"+n+".rgba16f"),crop);
