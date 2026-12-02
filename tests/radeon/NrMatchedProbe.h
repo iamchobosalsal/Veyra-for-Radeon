@@ -1,12 +1,14 @@
 // Offline replay only. Load the saved chain through the production codec.
 // Never write the source profile, open a capture device, or change user settings.
+#include <chrono>
 #include "veyra/engine/PresetLibrary.h"
 #include "veyra/pipeline/FramePacket.h"
 inline int matchedMain(int argc,wchar_t** argv) {
     require(argc==11||argc==12,"--matched profile source4k.nv12 output frames x y width height runtimeRoot dumpEvery [publishedPrefixLayers]");
     const bool publishedOnly=argc==12;
+    // Zero replays the same capture and FG stages with all NR layers bypassed.
     const unsigned prefix=publishedOnly?std::stoul(argv[11]):2;
-    require(prefix>0&&prefix<=engine::kMaxNrInstances,"unsupported NR prefix");
+    require(prefix<=engine::kMaxNrInstances,"unsupported NR prefix");
     const auto profile=std::filesystem::absolute(argv[1]),input=std::filesystem::absolute(argv[2]),out=std::filesystem::absolute(argv[3]);
     const unsigned frames=std::stoul(argv[4]),every=std::stoul(argv[10]);
     constexpr unsigned w=3840,h=2160;
@@ -39,8 +41,9 @@ inline int matchedMain(int argc,wchar_t** argv) {
     // logged capture contract, independently of the fixture container metadata.
     desc.rgbInput=false;desc.hdrInput=false;desc.hdrOutput=false;
     require(desc.fixedExecutionPlanError.empty(),"saved chain execution plan failed");
-    const unsigned layers=unsigned(desc.nrLayersModel.size());
-    require(layers==prefix&&desc.enableNr&&desc.enableFg&&desc.fgMultiplier==2,"saved NR and FG stages mismatch");
+    const bool expectNr=prefix!=0;
+    const unsigned layers=desc.enableNr?unsigned(desc.nrLayersModel.size()):0;
+    require(layers==prefix&&desc.enableNr==expectNr&&desc.enableFg&&desc.fgMultiplier==2,"saved NR and FG stages mismatch");
     require(!desc.convertVideoHdr()&&desc.workWidth==w&&desc.workHeight==h,"saved SDR output mismatch");
     if(!publishedOnly){
         require(!desc.enableSr&&desc.nrHoldStrength==.8f,"frozen baseline stage mismatch");
@@ -52,7 +55,7 @@ inline int matchedMain(int argc,wchar_t** argv) {
     gfx::D3D12DeviceContext ctx;gfx::CommandSlotRing ring;Status status=Status::Ok;gfx::DeviceContextDesc device;
     require(ctx.initialize(device,status)&&ctx.adapter().vendorId==0x1002&&ring.initialize(ctx.device(),ctx.directQueue(),ctx.fence(),ctx.fenceEvent(),8,status),"AMD replay device");
     pipeline::EnhanceGraph graph(ctx,ring);require(graph.initialize(desc)&&graph.createViews(),"matched graph init");
-    require(graph.nrCreated()&&graph.fgCreated()&&graph.nrLayerCount()==layers,"saved backends unavailable");
+    require(graph.nrCreated()==expectNr&&graph.fgCreated()&&graph.nrLayerCount()==layers,"saved backends unavailable");
     AVFrame* frame=av_frame_alloc();require(frame,"frame allocation");frame->format=AV_PIX_FMT_NV12;frame->width=w;frame->height=h;
     require(av_frame_get_buffer(frame,32)>=0,"frame buffer");
     pipeline::ColorDescription color;color.pixelFormat=pipeline::SourcePixelFormat::NV12;color.range=pipeline::ColorRange::Limited;
@@ -63,7 +66,9 @@ inline int matchedMain(int argc,wchar_t** argv) {
     for(unsigned f=0;f<frames;++f){
         for(unsigned plane=0;plane<2;++plane)for(unsigned y=0;y<(plane?h/2:h);++y)source.read(reinterpret_cast<char*>(frame->data[plane]+size_t(y)*frame->linesize[plane]),w);
         require(bool(source),"NV12 fixture read");pipeline::EnhanceGraph::FrameOutputs result;
+        const auto graphStart=std::chrono::steady_clock::now();
         require(graph.process(frame,f*1000./30,f==0,result,f+1,&color)&&ring.waitIdle()&&graph.resolveGeneration(result),"matched graph process");
+        const double graphMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-graphStart).count();
         require(result.batch.count==(f?2u:1u),"matched RIFE output count");const auto prefix="frame"+std::to_string(f);
         for(unsigned i=0;i<result.batch.count;++i){const auto& item=result.batch.frames[i];require(item.lease&&item.lease->ready(),"output lease");
             const bool generated=item.kind==pipeline::FrameKind::Generated;if(generated)++generatedCount;else ++realCount;
@@ -78,7 +83,7 @@ inline int matchedMain(int argc,wchar_t** argv) {
             }
             if(graph.flowResource())dump(ctx,ring,graph,graph.flowResource(),out/(prefix+"-flow.rg16f"),crop);
         }
-        observations<<"{\"frame\":"<<f<<",\"batch\":"<<result.batch.count<<",\"nrEvaluations\":"<<graph.metrics().nrEvaluateCount<<"}\n";
+        observations<<"{\"frame\":"<<f<<",\"batch\":"<<result.batch.count<<",\"nrEvaluations\":"<<graph.metrics().nrEvaluateCount<<",\"graphCompletionMs\":"<<graphMs<<"}\n";
         if(f%8==0)std::cout<<"MATCHED_FRAME "<<f<<std::endl;
     }
     require(graph.metrics().nrEvaluateCount==uint64_t(frames)*layers&&realCount==frames&&generatedCount==frames-1,"matched accounting");

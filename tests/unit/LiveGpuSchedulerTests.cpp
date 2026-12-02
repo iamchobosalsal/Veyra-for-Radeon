@@ -237,6 +237,35 @@ int main(){
     phase.observe(10000201,415000); // legacy 420000 minus the 0.5 ms margin
     check(phase.select(10000202,420000,333333,4)==420000,"slow batch immediately restores conservative phase");
     check(phase.select(21000000,420000,333333,4)==420000,"stale readiness cannot shorten a new pair");
+    {
+        veyra::engine::LivePairLatency fastPanel;
+        constexpr int64_t interval=333333,slot=interval/2,deadline=1000000;
+        check(fastPanel.presentLead(interval,2,240)==0,"startup keeps the full capture phase");
+        for(int i=0;i<24;++i){
+            fastPanel.observe(10000000+i,i%8==0?465000:410000);
+            fastPanel.select(10000001+i,470000,interval,2);
+            if(i==7)check(fastPanel.presentLead(interval,2,240)==5000,"the first advance is half a millisecond");
+        }
+        const auto lead=fastPanel.presentLead(interval,2,240);
+        check(lead==slot/4,"4K30 to 60 at 240 Hz can use one earlier refresh");
+        check(fastPanel.presentLead(interval,2,120)==0&&fastPanel.presentLead(interval,2,0)==0&&
+              fastPanel.presentLead(interval,3,240)==0,"a slower or unknown panel and other multipliers keep the learned phase");
+        using veyra::engine::livePairPresentDue;
+        check(livePairPresentDue(deadline,lead,0,slot)==deadline-lead,"ready midpoint can use the earlier opportunity");
+        check(livePairPresentDue(deadline,lead,deadline-slot-lead,slot)==deadline-lead,"on-time real frame advances by the same amount");
+        const auto justReady=deadline-slot-5000;
+        check(livePairPresentDue(deadline,lead,justReady,slot)==justReady+slot-slot/16,"a midpoint finishing near its due time keeps an almost full output slot");
+        check(livePairPresentDue(deadline,lead,deadline,slot)==deadline,"a late midpoint cannot push the real frame past its original deadline");
+        fastPanel.select(21000000,470000,interval,2);
+        check(!fastPanel.presentLead(interval,2,240),"expired readiness disables early presentation");
+        fastPanel.reset();
+        check(!fastPanel.presentLead(interval,2,240),"a reset clears the advance");
+        for(int i=0;i<48;++i){
+            fastPanel.observe(22000000+i,452000);
+            fastPanel.select(22000000+i,470000,interval,2);
+        }
+        check(fastPanel.presentLead(interval,2,240)==fastPanel.kMargin100ns,"steady interpolation only borrows its measured headroom");
+    }
     for(unsigned multiplier:{2u,4u,6u}){
         phase.reset();
         const int64_t interval=333667,ready=120000;

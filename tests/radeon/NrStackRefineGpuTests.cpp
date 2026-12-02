@@ -2,9 +2,11 @@
 // Analytic contracts on the real shader; waits/readbacks are diagnostic only.
 #include "FgProbeSupport.h"
 #include <limits>
+#include <string_view>
 int main(int argc,char** argv){try{
-    require(argc==2||argc==3,"usage: test NrStackRefine.dxil [benchmark]");
+    require(argc==2||argc==3,"usage: test NrStackRefine.dxil [benchmark|benchmark-source]");
     const bool benchmark=argc==3;
+    const bool sourceBenchmark=benchmark&&std::string_view(argv[2])=="benchmark-source";
     Host host;StateTracker states;const unsigned w=benchmark?1920:177,h=benchmark?1080:113;
     auto input=makeTexture(host.device.Get(),w,h,DXGI_FORMAT_R32G32B32A32_FLOAT,false);
     auto neural=makeTexture(host.device.Get(),w,h,DXGI_FORMAT_R32G32B32A32_FLOAT,false);
@@ -43,13 +45,19 @@ int main(int argc,char** argv){try{
     if(benchmark){
         auto a=image([](unsigned x,unsigned y){return std::array{.1f+.0001f*x,.2f+.0001f*y,.3f};});
         auto b=image([](unsigned x,unsigned y){return std::array{.3f+.0002f*x,.1f+.0001f*y,.2f};});
-        run(a,b); // warm-up, uploads and readback are outside the timestamp interval
+        run(a,b,sourceBenchmark,sourceBenchmark?1.f:0.f); // warm-up; uploads and readback are outside the timestamps
+        std::array<float,8> policy{};
+        if(sourceBenchmark){
+            const uint32_t preserve=1;
+            std::memcpy(policy.data(),&preserve,sizeof(preserve));
+            policy[1]=1.f;
+        }
         ComPtr<ID3D12QueryHeap> heap;D3D12_QUERY_HEAP_DESC desc{};desc.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;desc.Count=2;
         hr(host.device->CreateQueryHeap(&desc,IID_PPV_ARGS(&heap)),"benchmark query heap");
         UINT64 frequency=0;hr(host.queue->GetTimestampFrequency(&frequency),"timestamp frequency");
         for(unsigned batch=0;batch<5;++batch){
             host.begin();states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            const float unused[8]={};pass.bind(host.list.Get(),unused,gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
+            pass.bind(host.list.Get(),policy.data(),gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
             host.list->EndQuery(heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
             for(unsigned i=0;i<8;++i){host.list->Dispatch((w+15)/16,(h+15)/16,1);states.uavBarrier(host.list.Get(),output.Get());}
             host.list->EndQuery(heap.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
@@ -126,13 +134,80 @@ int main(int argc,char** argv){try{
         const float v=.25f+((x+y)%2?.015f:-.015f);
         return std::array{v*v,v*v,v*v};
     });
-    const auto shadowDetail=run(flat,shaded,true,1);
+    const auto shadedSource=image([](unsigned x,unsigned y){
+        const float v=.4f+((x+y)%2?.015f:-.015f);
+        return std::array{v*v,v*v,v*v};
+    });
+    const auto shadowDetail=run(shadedSource,shaded,true,1);
     const size_t center=(w*20+20)*4;
     const float dark=std::sqrt(shadowDetail[center]),light=std::sqrt(shadowDetail[center+4]);
     require((dark+light)*.5f>.35f&&std::abs(light-dark-.030f)<.0001f,
             "shadow tone or fine model detail lost");
     require(run(sky,sky,true,1)==sky,"source-tone policy changed identity");
-    std::cout<<"PASS broad SDR colour and shadow tone retained with fine model detail\n";
+    std::cout<<"PASS broad SDR colour and shadow tone retained with fine source detail\n";
+    // Over a smooth captured surface, a second inference can add dark and
+    // coloured flecks. Compare its output with the same broad light and no
+    // flecks. A real source edge in the middle of the panel must survive.
+    const auto panelLevel=[&](unsigned x,unsigned y){
+        return .35f+.0002f*float(y)+(x>=w/2?.12f:0.f);
+    };
+    const auto panel=image([&](unsigned x,unsigned y){
+        const float s=panelLevel(x,y);return std::array{s*s,s*s,s*s};
+    });
+    const auto evenLight=image([&](unsigned x,unsigned y){
+        const float v=panelLevel(x,y)+.04f;return std::array{v*v,v*v,v*v};
+    });
+    const auto mottled=image([&](unsigned x,unsigned y){
+        const float v=panelLevel(x,y)+.04f;
+        const float spot=.035f*std::cos(x*6.2831853f/9.f)*std::cos(y*6.2831853f/11.f);
+        return std::array{(v+spot)*(v+spot),(v+.65f*spot)*(v+.65f*spot),(v-.4f*spot)*(v-.4f*spot)};
+    });
+    const auto cleanPanel=run(panel,evenLight,true,1);
+    const auto guardedPanel=run(panel,mottled,true,1);
+    double addedEnergy=0,remainingEnergy=0;
+    for(unsigned y=20;y<h-20;++y)for(unsigned x=20;x<w/2-15;++x){
+        for(unsigned c=0;c<3;++c){
+            const unsigned i=(y*w+x)*4+c;
+            const float added=std::sqrt(mottled[i])-std::sqrt(evenLight[i]);
+            const float remaining=std::sqrt(guardedPanel[i])-std::sqrt(cleanPanel[i]);
+            addedEnergy+=added*added;remainingEnergy+=remaining*remaining;
+        }
+    }
+    require(remainingEnergy<.25*addedEnergy,"second layer added blotches to a smooth source");
+    const unsigned edge=(w*(h/2)+w/2)*4;
+    require(std::sqrt(cleanPanel[edge])-std::sqrt(cleanPanel[edge-4])>.115f,
+            "surface filtering softened the captured panel edge");
+    std::cout<<"PASS shaded surface rejects added luma and colour blotches with its edge retained\n";
+    // An antialiased trim edge has two intermediate samples. Only these
+    // shoulders should gain contrast. A one-pixel glint has no shoulder.
+    for(bool vertical:{false,true}){
+        const unsigned mid=(vertical?w:h)/2;
+        auto trim=[&](float offset){
+            return image([&](unsigned x,unsigned y){
+                const unsigned pos=vertical?x:y;
+                float v=.32f;
+                if(pos==mid-16||pos>mid)v=.52f;
+                else if(pos==mid-1)v=.36f;
+                else if(pos==mid)v=.48f;
+                v+=offset;
+                return std::array{v*v,(v+.03f)*(v+.03f),(v-.02f)*(v-.02f)};
+            });
+        };
+        const auto inputTrim=trim(0);
+        const auto outputTrim=run(inputTrim,trim(.04f),true,1);
+        const unsigned length=vertical?w:h;
+        for(unsigned pos=0;pos<length;++pos){
+            const unsigned i=(vertical?(h/2)*w+pos:pos*w+w/2)*4;
+            for(unsigned c=0;c<3;++c){
+                const float change=std::sqrt(outputTrim[i+c])-std::sqrt(inputTrim[i+c])-.01f;
+                if(pos==mid-1||pos==mid){
+                    const float outward=pos==mid?change:-change;
+                    require(outward>.002f&&outward<.0081f,"trim edge gain missing or excessive");
+                }else require(std::abs(change)<.0001f,"halo or added glint on a flat trim surface");
+            }
+        }
+    }
+    std::cout<<"PASS small trim contrast gain without halo or glint amplification\n";
     // A cheek highlight and a nearby soft crease sit on the same lighting
     // offset. Preserve both local changes while correcting the common offset.
     const auto shaped = image([](unsigned x, unsigned y) {

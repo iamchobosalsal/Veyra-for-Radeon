@@ -343,8 +343,13 @@ void syncVideoCovers(QQuickWindow* window, QQuickItem* host, qreal inset) {
     QList<QRect> holes;       // x, y, w, h; the radius rides along as a fifth rect
     for (const Cover& c : covers) {
         const QRectF local = c.rect.translated(-origin);
-        holes << QRect(int(std::floor(local.left() * dpr)), int(std::floor(local.top() * dpr)),
-                       int(std::ceil(local.width() * dpr)) + 1, int(std::ceil(local.height() * dpr)) + 1);
+        if (local.isEmpty()) continue;
+        const QRect hole(int(std::floor(local.left() * dpr)), int(std::floor(local.top() * dpr)),
+                         int(std::ceil(local.width() * dpr)) + 1, int(std::ceil(local.height() * dpr)) + 1);
+        // A panel beside the video does not clip the native window. Leaving a
+        // redundant window region on a fullscreen swapchain can keep it composed.
+        if (!hole.intersects(QRect(0, 0, w, h))) continue;
+        holes << hole;
         holes << QRect(0, 0, int(std::round(c.radius * dpr * 2)), 0);
     }
     // cineIn rides along as a marker entry so one cache covers both, and the last
@@ -404,13 +409,20 @@ void syncVideoCovers(QQuickWindow* window, QQuickItem* host, qreal inset) {
         CombineRgn(region, region, cut, RGN_DIFF);
         DeleteObject(cut);
     }
+    // A rounded corner can overlap the client bounds without masking a pixel.
+    RECT bounds{};
+    if (GetRgnBox(region, &bounds) == SIMPLEREGION && bounds.left == 0 && bounds.top == 0 &&
+        bounds.right == w && bounds.bottom == h) {
+        DeleteObject(region);
+        region = nullptr;
+    }
     SetLastError(0);
     const int result = SetWindowRgn(g_video, region, TRUE); // the system owns the region on success
     const DWORD error = result ? 0 : GetLastError();
-    if (!result) DeleteObject(region);
+    if (!result && region) DeleteObject(region);
     veyra::log::info("qml-window", std::format(
         "SetWindowRgn covers={} size={}x{} result={} error={}",
-        covers.size(), w, h, result, error));
+        holes.size() / 2, w, h, result, error));
     logVideoWindowState(window, host, "region");
 }
 } // namespace

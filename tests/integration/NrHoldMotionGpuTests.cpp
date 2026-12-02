@@ -205,6 +205,22 @@ int main(int argc, char** argv) { try {
         f.pass.reset(); host.begin(); f.pass.run(host.list.Get(), f.states, false, 0, .02f); host.complete();
         check("zero strength leaves history inactive", f.pass.active() ? 1.f : 0.f, 0);
     }
+    // A stripe below the hold tolerance is still real detail if its patch
+    // reappears one pixel over. Read the entering and leaving edges at once.
+    for (bool vertical : {false, true}) {
+        Fixture f(host, 37, 23, 37, 23);
+        auto stripe = [vertical](unsigned pos) { return pixels(37, 23, [=](unsigned x, unsigned y) {
+            const float v = (vertical ? y : x) == pos ? .5075f : .5f;
+            return Pixel{v, v, v, 1};
+        }); };
+        auto a = stripe(12);
+        f.run(a, a, true);
+        for (unsigned pos : {13u, 12u, 11u}) {
+            auto current = stripe(pos);
+            check(vertical ? "low contrast vertical movement" : "low contrast horizontal movement",
+                  error(f.run(current, current, false), current), .001f);
+        }
+    }
     // Tiny source noise should still be held, rather than disabling temporal
     // stabilization everywhere to make the motion assertions pass.
     {

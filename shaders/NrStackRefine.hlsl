@@ -44,10 +44,17 @@ float3 retainSourceTone(int2 p, int2 extent, float3 source, float3 neural) {
     float3 reference = perceptual(source);
     float3 model = perceptual(neural);
     float3 sum = 0;
+    float sourceVariation = 0;
+    float changeSquared = 0;
+    float3 sourceDetail = 0;
+    // Axial neighbours relative to the centre, in source and reconstructed luma.
+    float2 axialSum = 0, axialMin = 0, axialMax = 0;
+    const float3 lumaWeights = float3(.2126, .7152, .0722);
     float mass = 0;
     [unroll] for (int y = -1; y <= 1; ++y) {
         [unroll] for (int x = -1; x <= 1; ++x) {
-            int2 q = clamp(p + 3 * int2(x, y), int2(0, 0), extent - 1);
+            int step = x != 0 && y != 0 ? 5 : 3;
+            int2 q = clamp(p + step * int2(x, y), int2(0, 0), extent - 1);
             float3 before = perceptual(inputImage[q].rgb);
             float3 after = perceptual(neuralImage[q].rgb);
             if (!all(isfinite(before)) || !all(isfinite(after))) continue;
@@ -55,11 +62,20 @@ float3 retainSourceTone(int2 p, int2 extent, float3 source, float3 neural) {
             float spatial = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
             float w = spatial / (1.0 + dot(distance, distance) / (.06 * .06));
             sum += w * (after - before);
+            sourceVariation += w * dot(abs(distance), lumaWeights);
+            float lightChange = dot(after - before, lumaWeights);
+            changeSquared += w * lightChange * lightChange;
+            if (abs(x) + abs(y) == 1) {
+                float2 offset = float2(dot(distance, lumaWeights), dot(after - model, lumaWeights));
+                axialSum += offset;
+                axialMin = min(axialMin, offset);
+                axialMax = max(axialMax, offset);
+            }
+            sourceDetail -= w * distance;
             mass += w;
         }
     }
     float3 broad = sum / max(mass, 1.0);
-    const float3 lumaWeights = float3(.2126, .7152, .0722);
     float localLuma = dot(broad, lumaWeights);
 
     // A uniform cast extends across a surface. A cheek highlight or the
@@ -94,9 +110,42 @@ float3 retainSourceTone(int2 p, int2 extent, float3 source, float3 neural) {
     float lumaCorrection = lerp(localLuma, commonLuma, .8);
     float3 correction = SourceToneWeight * (.75 * lumaCorrection + .90 * (broad - localLuma));
     float3 delta = model - reference;
-    // A broad change on the neighbourhood cannot push a channel past its
-    // current source value or add a halo to an unchanged local feature.
-    return toLinear(model - clamp(correction, min(delta, 0), max(delta, 0)));
+    // Keep the local lighting from the learned change. Where the captured
+    // surface is smooth, damp short variations in that change before adding
+    // it to the original pixel. An eye, decal or panel edge in the source
+    // opens the gate for the full reconstruction.
+    float smoothSurface = 1 - smoothstep(.009, .038, sourceVariation / max(mass, 1.0));
+    float3 detail = delta - broad;
+    float3 allowance = .30 * abs(sourceDetail) / max(mass, 1.0);
+    // A smooth highlight or crease has the same falloff at both scales.
+    // Let it carry a small aligned luma change through the fine-detail filter.
+    float surfaceLightDelta = localLuma - nearLuma;
+    float falloffLight = .30 * surfaceLightDelta * smoothstep(.014, .035, abs(surfaceLightDelta));
+    float fineLight = clamp(dot(detail, lumaWeights), min(falloffLight, 0), max(falloffLight, 0));
+    float3 fine = detail - fineLight;
+    model -= SourceToneWeight * smoothSurface * (fine - clamp(fine, -allowance, allowance));
+    delta = model - reference;
+    // Limit tone compensation to the surviving model change in each channel.
+    float3 corrected = delta - clamp(correction, min(delta, 0), max(delta, 0));
+    // Inconsistent light changes among similar neighbouring colours can also
+    // leave a wider stain. Keep strong, smooth lighting gradients and limit
+    // this correction to the model's remaining change on each channel.
+    float scatterNear = sqrt(max(0, changeSquared / max(mass, 1.0) - localLuma * localLuma));
+    float irregular = smoothstep(.20, .70, scatterNear / (abs(surfaceLightDelta) + .003));
+    float localStain = .65 * smoothSurface * irregular * surfaceLightDelta * SourceToneWeight;
+    float3 result = reference + corrected - clamp(localStain, min(corrected, 0), max(corrected, 0));
+
+    // Steepen only the interior of an edge present in both images. Clamping
+    // to neighbouring values gives flat plateaus and isolated glints zero gain.
+    float2 shoulder = clamp(-.25 * axialSum, axialMin, axialMax);
+    float aligned = clamp(shoulder.y, min(shoulder.x, 0), max(shoulder.x, 0));
+    float2 span = axialMax - axialMin;
+    float edgeWeight = smoothstep(.06, .155, min(span.x, span.y));
+    float limit = min(.007, dot(abs(corrected), lumaWeights));
+    float lift = SourceToneWeight * edgeWeight * clamp(.24 * aligned, -limit, limit);
+    float floorRoom = max(0, min(result.r, min(result.g, result.b)));
+    float ceilingRoom = max(0, 1 - max(result.r, max(result.g, result.b)));
+    return toLinear(result + clamp(lift, -floorRoom, ceilingRoom));
 }
 
 [numthreads(16,16,1)]

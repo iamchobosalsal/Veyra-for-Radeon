@@ -1,8 +1,8 @@
 # Building the Radeon community preview
 
-This is the modified source for `v1.0.3`, extending the Radeon 1.0.2 fork and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-12-01. It is not an upstream Veyra release.
+This is the modified source for `v1.0.4`, extending the Radeon 1.0.3 fork and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-12-03. It is not an upstream Veyra release.
 
-The source and binary manifests identify the release commit and build outputs. The Radeon SDR NR changes preserve the first pair of compatible layers when a third is enabled, reduce repeated broad highlights, and refine moving surface detail. [Radeon 1.0.3 validation](RELEASE_1.0.3_VALIDATION.md)
+The source and binary manifests identify the release commit and build outputs. The Radeon SDR NR changes suppress blotches on low-detail surfaces and gently reinforce source edges. The capture preview can present a ready RIFE 2X pair earlier on high-refresh displays. [Radeon 1.0.4 validation](RELEASE_1.0.4_VALIDATION.md)
 
 ## Dependencies
 
@@ -35,7 +35,7 @@ cmake -S . -B build-radeon -G Ninja `
   -DVEYRA_AMF_SDK_ROOT=C:/deps/AMF-1.5.3/amf/public `
   -DVEYRA_DXC_EXECUTABLE=C:/deps/dxc/bin/x64/dxc.exe `
   -DVEYRA_RADEON_FORK=ON `
-  -DVEYRA_DISPLAY_VERSION=1.0.3 `
+  -DVEYRA_DISPLAY_VERSION=1.0.4 `
   -DVEYRA_UPDATE_INSTALL_ENABLED=OFF `
   -DVEYRA_UPDATE_REPOSITORY= `
   -DVEYRA_UPDATE_PUBLIC_KEY= `

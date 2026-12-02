@@ -6,13 +6,18 @@
 
 원본 Veyra 프로젝트의 공식 배포판이 아니며, AMD 또는 NVIDIA의 공식 제품도 아닙니다.
 
-이번 버전은 **1.0.3 · Radeon**입니다. Windows x64용 실험 버전이며, [Releases](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases)에서 프로그램과 대응 소스를 제공합니다.
+이번 버전은 **1.0.4 · Radeon**입니다. Windows x64용 실험 버전이며, [Releases](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases)에서 프로그램과 대응 소스를 제공합니다.
 
-[**프로그램 ZIP 다운로드 · Windows x64**](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.3/Veyra-Radeon-1.0.3-AMD-win64-portable.zip) · [릴리스 설명 및 소스](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/tag/v1.0.3)
+[**프로그램 ZIP 다운로드 · Windows x64**](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.4/Veyra-Radeon-1.0.4-AMD-win64-portable.zip) · [릴리스 설명 및 소스](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/tag/v1.0.4)
 
 실행하려면 위 프로그램 ZIP을 받으세요. 저장소의 **Code → Download ZIP**과 `corresponding-source.zip`은 개발용 소스입니다.
 
-[사진으로 따라 하는 한국어 매뉴얼 (HTML)](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.3/Veyra-Radeon-Guide.ko.html)을 내려받아 브라우저에서 열면 설치, 캡처 카드 연결, NR 레이어와 프레임 생성 설정을 화면별로 따라갈 수 있습니다.
+[사진으로 따라 하는 한국어 매뉴얼 (HTML)](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.4/Veyra-Radeon-Guide.ko.html)을 내려받아 브라우저에서 열면 설치, 캡처 카드 연결, NR 레이어와 프레임 생성 설정을 화면별로 따라갈 수 있습니다.
+
+### 2026-12-03 · 1.0.4 변경 사항
+
+- SDR 다중 레이어 NR에서 피부와 차체 도장의 잔얼룩을 줄이고, 원본에 보이는 윤곽과 머리카락을 조금 더 또렷하게 살렸습니다. 움직일 때 이전 프레임의 무늬가 남는 현상도 줄였습니다.
+- 고주사율 화면에서 RIFE 2배를 켰을 때 준비된 프레임을 조금 더 일찍 표시합니다. RX 9070 XT·240 Hz에서 4K 게임 녹화 영상으로 검증했습니다. [측정 조건과 결과](docs/radeon/RELEASE_1.0.4_VALIDATION.md)
 
 ### 2026-12-01 · 1.0.3 변경 사항
 
@@ -100,12 +105,12 @@ Radeon용 새 버전은 위 Releases에서 확인하고 **별도 폴더에 설�
 
 원본 업데이트는 변경 내용을 병합하고 Radeon에서 검증한 뒤 별도 릴리스로 제공합니다. 아직 나오지 않은 원본 버전과의 호환성까지 자동 보장하는 구조는 아닙니다.
 
-- 프로그램: `versions/1.0.3/`
+- 프로그램: `versions/1.0.4/`
 - 설정: `runtime_local/user-data-2.0.0/`
-- 동봉 NR 모델: `versions/1.0.3/runtime/amd-nr/assets/`
+- 동봉 NR 모델: `versions/1.0.4/runtime/amd-nr/assets/`
 - 선택한 모델 폴더 위치: `runtime_local/radeon/nr-assets-path.txt` (개인 로컬 파일, 배포본 제외)
 
-Radeon 릴리스 태그는 `v1.0.3`입니다. 압축을 새 폴더에 풀고 최상위의 **Veyra.exe**를 실행하세요.
+Radeon 릴리스 태그는 `v1.0.4`입니다. 압축을 새 폴더에 풀고 최상위의 **Veyra.exe**를 실행하세요.
 
 이전 버전의 측정값도 확인할 수 있습니다. [1.0.1 검증 기록](docs/radeon/RELEASE_1.0.1_VALIDATION.md) · [1.0.0 검증 기록](docs/radeon/RELEASE_1.0.0_VALIDATION.md)
 

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <vector>
@@ -11,11 +12,13 @@ class LivePairLatency {
     struct Sample { int64_t time, delay; };
     std::deque<Sample> samples_;
     int64_t selected_=0;
+    unsigned recentSamples_=0;
+    int64_t typicalHeadroom_=0;
 public:
     // Beyond the 95th percentile of readiness; LiveArrivalSmoother::kLead100ns
     // takes part of it back on callback-anchored capture.
     static constexpr int64_t kMargin100ns=5000;
-    void reset(){samples_.clear();selected_=0;}
+    void reset(){samples_.clear();selected_=0;recentSamples_=0;typicalHeadroom_=0;}
     void observe(int64_t now,int64_t requiredDelay){
         if(requiredDelay<=0||requiredDelay>20000000)return;
         while(!samples_.empty()&&(samples_.size()>=64||samples_.front().time<now-10000000))samples_.pop_front();
@@ -24,6 +27,8 @@ public:
     int64_t select(int64_t now,int64_t legacyDelay,int64_t interval,unsigned multiplier,int64_t samplingAllowance=0){
         std::vector<int64_t> current;
         for(const auto& sample:samples_)if(sample.time>=now-10000000)current.push_back(sample.delay);
+        recentSamples_=unsigned(current.size());
+        typicalHeadroom_=0;
         if(current.size()<8||interval<=0||multiplier<2){selected_=legacyDelay;return selected_;}
         const auto index=(current.size()*95+99)/100-1;
         std::nth_element(current.begin(),current.begin()+index,current.end());
@@ -36,9 +41,30 @@ public:
         const auto target=std::min(limit,current[index]+kMargin100ns);
         const auto step=std::min<int64_t>(5000,interval/multiplier/8);
         selected_=std::clamp(selected_?selected_-step:legacyDelay,target,limit);
+        if(multiplier==2){
+            const auto median=current.begin()+current.size()/2;
+            std::nth_element(current.begin(),median,current.begin()+index+1);
+            typicalHeadroom_=std::max<int64_t>(0,selected_-*median);
+        }
         return selected_;
     }
+    // On a fast fixed-refresh panel a ready 2X pair can use an earlier scan.
+    // Ramp into that lead only after learning readiness. The original pair
+    // deadlines still govern interpolation admission, expiry and margin samples.
+    int64_t presentLead(int64_t interval,unsigned multiplier,double refreshHz)const{
+        if(recentSamples_<8||multiplier!=2||interval<=0||!std::isfinite(refreshHz))return 0;
+        const auto slot=interval/2;
+        if(refreshHz*slot<2.99e7)return 0; // at least three refreshes per output slot
+        const auto refresh=int64_t(std::llround(1e7/refreshHz));
+        return std::min({refresh,slot/4,typicalHeadroom_,int64_t(recentSamples_-7)*5000});
+    }
 };
+// Borrow at most a sixteenth of an output slot from the actual midpoint.
+// When interpolation runs late, B can still use its original deadline.
+inline int64_t livePairPresentDue(int64_t deadline,int64_t lead,int64_t lastMidpoint,int64_t slot){
+    if(!lead||!lastMidpoint)return deadline-lead;
+    return std::min(deadline,std::max(deadline-lead,lastMidpoint+slot-slot/16));
+}
 // Extra time on a capture-card FG pair's deadlines, on top of the learned phase,
 // so that 99 of 100 generated frames are ready by their deadline, never more than
 // 1 ms (user, 2026-11-13: automatic, up to 1 ms). The phase sits at the 95th
