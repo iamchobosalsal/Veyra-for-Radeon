@@ -24,6 +24,7 @@ using Microsoft::WRL::ComPtr;
 using namespace veyra::pipeline::rdna3;
 namespace {
 FILE* logfile=nullptr;
+constexpr uint64_t kReclaimFrames=256;
 bool hrFailed(int line,HRESULT hr){if(SUCCEEDED(hr))return false;if(logfile){fprintf(logfile,"worker line=%d hr=0x%08X\n",line,unsigned(hr));fflush(logfile);}return true;}
 void logLine(int level,const char* message){if(logfile){fprintf(logfile,"level=%d %s\n",level,message);fflush(logfile);}}
 bool readAll(HANDLE pipe,void* data,DWORD size){DWORD offset=0;while(offset<size){DWORD n=0;if(!ReadFile(pipe,static_cast<char*>(data)+offset,size-offset,&n,nullptr)||!n)return false;offset+=n;}return true;}
@@ -99,7 +100,7 @@ struct Worker {
            hrFailed(__LINE__,D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&device)))){error="selected D3D12 adapter LUID is unavailable";return false;}
         DXGI_ADAPTER_DESC1 desc{};adapter->GetDesc1(&desc);
 #ifndef VEYRA_RDNA3_CONTRACT_WORKER
-        if(veyra::pipeline::amdNrProvider(desc.VendorId,desc.Description)!=veyra::pipeline::AmdNrProvider::RedDukeRdna3){error="this worker requires the selected AMD RX7000 adapter";return false;}
+        if(veyra::pipeline::amdNrProvider(desc.VendorId,desc.DeviceId,desc.Description,desc.DeviceId)!=veyra::pipeline::AmdNrProvider::RedDukeRdna3){error="this worker requires the selected AMD RX7000 adapter";return false;}
         // HIP SDK installs may set HIP_PATH without changing global PATH. Load
         // the actual HIP7 library absolutely in this worker only.
         wchar_t system[MAX_PATH]{},sdk[32768]{};GetSystemDirectoryW(system,MAX_PATH);
@@ -112,7 +113,16 @@ struct Worker {
         diagnostics::phase("hip-device-selection");
         selectHipDevice(hip,init.adapterLuid);
         diagnostics::phase("device-and-shared-resource-setup");
-        if(!LoadLibraryExW(hip.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32)){error="AMD HIP7 load failed win32="+std::to_string(GetLastError());return false;}
+        const auto module=LoadLibraryExW(hip.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if(!module){error="AMD HIP7 load failed win32="+std::to_string(GetLastError());return false;}
+        wchar_t actual[32768]{};
+        const auto reported=GetModuleFileNameW(module,actual,DWORD(std::size(actual)));
+        if(reported&&reported<std::size(actual)){
+            const auto utf8=std::filesystem::path(actual).u8string();
+            fprintf(logfile,"HIP library=%s\n",reinterpret_cast<const char*>(utf8.c_str()));
+            fflush(logfile);
+        }
+        logLine(2,"using packaged code/cache; runtime translation is disabled");
         const auto snippet=std::filesystem::path(init.runtime.data())/L"nvngx_dlssnr.dll";
         DWORD ignored=0;const DWORD size=GetFileVersionInfoSizeW(snippet.c_str(),&ignored);std::vector<uint8_t> version(size);VS_FIXEDFILEINFO* info=nullptr;UINT count=0;
         if(!size||!GetFileVersionInfoW(snippet.c_str(),0,size,version.data())||!VerQueryValueW(version.data(),L"\\",reinterpret_cast<void**>(&info),&count)||
@@ -221,6 +231,23 @@ struct Worker {
 #endif
         last=e.h.sequence;return true;
     }
+    // HIP frees the records of a frame's asynchronous commands only when a CPU
+    // call waits for the context: without one they grew by about 71 KB a frame
+    // (56 GB after 7 h on an RX 7700). Called after the reply, so the host never
+    // waits for it, and the host has already signalled the frame's producer fence.
+    void reclaim(){
+#ifndef VEYRA_RDNA3_CONTRACT_WORKER
+        if(last%kReclaimFrames)return;
+        using Synchronize=int(*)();
+        static const auto synchronize=reinterpret_cast<Synchronize>(GetProcAddress(GetModuleHandleW(L"nvcuda.dll"),"cuCtxSynchronize"));
+        static bool reported=false;
+        const int result=synchronize&&network.make_current(error)?synchronize():-1;
+        if(result&&!reported){
+            reported=true;char line[128]{};
+            _snprintf_s(line,sizeof(line),_TRUNCATE,"command reclaim failed code=%d; worker memory will grow",result);logLine(1,line);
+        }
+#endif
+    }
     void close(uint64_t finalConsumer){
         // The parent signals producer after its final output consumer. Releasing
         // HIP imports before that would race another queue's read of the image.
@@ -243,6 +270,9 @@ int wmain(int argc,wchar_t** argv){
     HANDLE input=reinterpret_cast<HANDLE>(uintptr_t(_wcstoui64(argv[1],nullptr,10)));
     HANDLE output=reinterpret_cast<HANDLE>(uintptr_t(_wcstoui64(argv[2],nullptr,10)));
     Worker w;if(!readAll(input,&w.init,sizeof(w.init)))return 3;
+#ifdef VEYRA_RDNA3_CONTRACT_WORKER
+    if(std::filesystem::exists(std::filesystem::path(w.init.runtime.data())/L"contract-no-init-reply"))Sleep(INFINITE);
+#endif
     const bool opened=w.open();if(!opened)logLine(0,w.error.c_str());if(!answer(output,0,opened?0:1,w.error)||!opened)return 4;
     for(;;){
         Header h;if(!readAll(input,&h,sizeof(h)))return 5;
@@ -250,6 +280,7 @@ int wmain(int argc,wchar_t** argv){
         if(!validHeader(h,Op::Evaluate,sizeof(Evaluate)))return 6;
         Evaluate e;e.h=h;if(!readAll(input,reinterpret_cast<char*>(&e)+sizeof(h),sizeof(e)-sizeof(h)))return 7;
         const bool ok=w.evaluate(e);if(!answer(output,e.h.sequence,ok?0:1,w.error)||!ok)return 8;
+        w.reclaim();
 #ifdef VEYRA_RDNA3_CONTRACT_WORKER
         if(std::filesystem::exists(std::filesystem::path(w.init.runtime.data())/L"contract-crash-after-ack"))return 99;
 #endif

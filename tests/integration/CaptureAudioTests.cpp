@@ -2,6 +2,7 @@
 #include "veyra/sink/WasapiAudioSink.h"
 #include "veyra/sink/AudioFormat.h"
 #include "veyra/sink/RecordingAudioTap.h"
+#include "veyra/sink/HdmiBitstreamOutput.h"
 #include "veyra/source/AudioInputRecovery.h"
 #include <chrono>
 #include <thread>
@@ -24,7 +25,14 @@ int main(int argc,char** argv){
             else std::this_thread::sleep_until(due);
         }
     } pacer;
-    if(argc>=2&&std::string_view(argv[1])=="--record-monitor-off"){
+    const auto mode=argc>=2?std::string_view(argv[1]):std::string_view{};
+    const bool hdmiBranch=mode=="--hdmi-branch";
+    const bool bitstreamReservation=mode=="--bitstream-reservation";
+    if((hdmiBranch||bitstreamReservation)&&enumerateRenderEndpoints().empty()){
+        std::cout<<"SKIP HDMI branch PCM integration: no active render endpoint\n";
+        return 77;
+    }
+    if(mode=="--record-monitor-off"||hdmiBranch||bitstreamReservation){
         // Production converter/renderer with two consumers and zero local gain.
         // No microphone or physical capture device is opened.
         struct Tap final : RecordingAudioSink {
@@ -40,25 +48,49 @@ int main(int argc,char** argv){
         auto recording=std::make_shared<Tap>(),replay=std::make_shared<Tap>();
         addRecordingAudioSink(recording);addRecordingAudioSink(replay);
         CaptureAudioSession output;const auto wave=floatWave({2,SPEAKER_FRONT_LEFT|SPEAKER_FRONT_RIGHT});
+        HdmiBitstreamOutput hdmi;
+        if(hdmiBranch){
+            setForceStereoDownmix(true);
+            hdmi.configure({true,L"{0.0.0.00000000}.{e4c6d785-02b3-41d7-ab02-fce86693bd9e}"});
+        }
         output.setGain(0);output.setSync(2,0);
         if(!output.configure(wave.Format,sizeof(wave))||!output.start())return 2;
         std::vector<float> block(480*2);const auto start=Clock::now();
+        bool sawRecordingOnly=false;
         for(unsigned n=0;n<220;++n){
             pacer.until(start+std::chrono::milliseconds(n*10));
+            if(hdmiBranch&&n%3==0){
+                const uint8_t words[]{0x77,0x0b,0,0};
+                hdmi.submit(1,32,48000,words);
+            }
             for(unsigned f=0;f<480;++f)block[f*2]=block[f*2+1]=float(.25*std::sin(2*3.141592653589793*1000*(n*480+f)/48000.0));
             if(!output.push(block.data(),block.size()*sizeof(float),n*10.0,n==0))return 3;
             const auto host=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()/100;
             output.videoPresented(n*10.0,host,host);
+            if(bitstreamReservation&&n==40){
+                const auto endpoint=activeRenderEndpoint();
+                if(!endpoint.valid)return 4;
+                setBitstreamRenderEndpoint(endpoint.id);
+            }
+            if(bitstreamReservation&&n==105){
+                const auto state=output.snapshot();
+                std::lock_guard lock(recording->mutex);
+                sawRecordingOnly=state.available&&!state.running&&state.outputChannels==0&&recording->frames>36000;
+                setBitstreamRenderEndpoint({});
+            }
             if(n==110)removeRecordingAudioSink(recording.get());
         }
         const auto state=output.snapshot();output.stop();
         removeRecordingAudioSink(recording.get());removeRecordingAudioSink(replay.get());
         const bool pass=recording->frames>24000&&replay->frames>recording->frames+24000&&recording->energy>100&&replay->energy>100
             &&recording->peak>.2&&replay->peak>.2&&recording->monotonic&&replay->monotonic&&recording->validFormat&&replay->validFormat
-            &&state.inputBlocks==220&&!recordingAudioActive();
+            &&state.inputBlocks==220&&!recordingAudioActive()
+            &&(!hdmiBranch||(state.running&&state.outputChannels==2&&hdmi.state().status==HdmiBitstreamStatus::Error))
+            &&(!bitstreamReservation||(sawRecordingOnly&&state.running));
         std::cout<<(pass?"PASS ":"FAIL ")<<"monitor gain=0 recordingFrames="<<recording->frames<<" replayFrames="<<replay->frames
             <<" recordingPeak="<<recording->peak<<" replayPeak="<<replay->peak<<" inputBlocks="<<state.inputBlocks
-            <<" timestampsMonotonic="<<(recording->monotonic&&replay->monotonic)<<std::endl;
+            <<" timestampsMonotonic="<<(recording->monotonic&&replay->monotonic)
+            <<" recordingOnly="<<sawRecordingOnly<<std::endl;
         return pass?0:1;
     }
     if(argc>=2&&std::string_view(argv[1])=="--endpoint-switch"){
@@ -150,6 +182,104 @@ int main(int argc,char** argv){
         const auto s=output.snapshot();output.stop();
         const bool pass=s.running&&s.inputFloating&&s.inputSampleRate==48000&&s.inputBlocks==250&&s.nonFiniteSamples==0&&s.bufferedMs<200&&s.compensationMs<100&&s.syncClockFallback;
         std::cout<<(pass?"PASS ":"FAIL ")<<"Xbox float/independent RTP origins: running="<<s.running<<" blocks="<<s.inputBlocks<<" bufferedMs="<<s.bufferedMs<<" compensationMs="<<s.compensationMs<<" fallback="<<s.syncClockFallback<<'\n';
+        return pass?0:1;
+    }
+    if(mode=="--ps5-audio-startup"){
+        if(enumerateRenderEndpoints().empty()){
+            std::cout<<"SKIP PS5 audio startup: no active render endpoint\n";
+            return 77;
+        }
+        // Mark the fresh PCM with a distinct amplitude in each channel. The
+        // pre-gain tap verifies the first buffer of the muted WASAPI renderer.
+        struct StartupTap final : RecordingAudioSink {
+            size_t frames=0,pairedMarkers=0;
+            bool stereo=true;
+            void renderedPcm(const float* pcm,size_t count,const AudioFormat& format,int64_t,const void*)override{
+                stereo=stereo&&format==AudioFormat{};
+                constexpr size_t startupFrames=960;
+                const size_t inspect=std::min(count,startupFrames-std::min(frames,startupFrames));
+                if(stereo){
+                    for(size_t i=0;i<inspect;++i)
+                        if(pcm[2*i]>.16f&&pcm[2*i+1]<-.26f)++pairedMarkers;
+                }
+                frames+=count;
+            }
+        };
+        struct StartupResult {
+            bool valid=false;
+            unsigned startBlock=0;
+            double targetMs=0,settledMs=0;
+            size_t pairedMarkers=0;
+        };
+        constexpr unsigned freshBlock=100;
+        auto run=[&](std::string_view name,CaptureVideoSyncClock clock,bool stale,unsigned syncMode,int offset){
+            CaptureAudioSession output;
+            const auto wave=floatWave(AudioFormat{});
+            output.setGain(0);
+            output.setSync(syncMode,offset);
+            if(!output.configure(wave.Format,sizeof(wave))||!output.start({},clock))return StartupResult{};
+            const auto tap=std::make_shared<StartupTap>();
+            addRecordingAudioSink(tap);
+            const auto begin=Clock::now();
+            const unsigned firstPicture=stale?85:0;
+            const unsigned blocks=stale?freshBlock+54:54;
+            StartupResult result;
+            result.startBlock=blocks;
+            std::vector<float> pcm(480*2);
+            bool fed=true;
+            for(unsigned i=0;i<blocks&&fed;++i){
+                pacer.until(begin+std::chrono::milliseconds(i*10));
+                // PS5 gives the audio thread two 10 ms pieces per callback.
+                if(i%2==0){
+                    for(unsigned block=i;block<i+2&&fed;++block){
+                        const bool marker=!stale||block>=freshBlock-6;
+                        for(size_t frame=0;frame<480;++frame){
+                            pcm[2*frame]=marker?.25f:.0125f;
+                            pcm[2*frame+1]=marker?-.38f:-.02f;
+                        }
+                        fed=output.push(pcm.data(),pcm.size()*sizeof(float),double(block)*10,block==0);
+                    }
+                }
+                if(i>=firstPicture&&(i-firstPicture)%3==0){
+                    const bool old=stale&&i<freshBlock;
+                    // Drain progressively newer queued pictures until the
+                    // delay settles. A steady slow stream is a separate core case.
+                    const int64_t delayMs=old?739-int64_t(i-firstPicture)*42:39;
+                    const double biasMs=old?0:39;
+                    const auto host=std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()/100;
+                    output.videoPresented(double(i)*10-double(delayMs)-biasMs,host,host-delayMs*10000);
+                }
+                const auto state=output.snapshot();
+                if(state.running&&result.startBlock==blocks){
+                    result.startBlock=i;
+                    result.targetMs=state.compensationMs;
+                }
+                result.settledMs=state.compensationMs;
+            }
+            const auto state=output.snapshot();
+            output.stop();
+            removeRecordingAudioSink(tap.get());
+            result.valid=fed&&state.inputBlocks==blocks&&state.overflows==0&&tap->stereo&&tap->frames>10000;
+            result.pairedMarkers=tap->pairedMarkers;
+            std::cout<<name<<" valid="<<result.valid<<" startMs="<<result.startBlock*10
+                <<" firstTargetMs="<<result.targetMs<<" settledMs="<<result.settledMs
+                <<" pairedMarkers="<<result.pairedMarkers<<" tapFrames="<<tap->frames
+                <<" discardedFrames="<<state.recoveryDiscardedFrames<<"\n";
+            return result;
+        };
+        const auto legacy=run("Shared PTS / stale",CaptureVideoSyncClock::StreamPts,true,0,0);
+        const auto guarded=run("PS5 / stale",CaptureVideoSyncClock::RemotePlayArrival,true,0,0);
+        const auto healthy=run("PS5 / healthy",CaptureVideoSyncClock::RemotePlayArrival,false,0,0);
+        const auto manual=run("PS5 / manual",CaptureVideoSyncClock::RemotePlayArrival,false,1,55);
+        const auto off=run("PS5 / off",CaptureVideoSyncClock::RemotePlayArrival,false,2,0);
+        const auto expected=[](double actual,double target){return std::abs(actual-target)<.1;};
+        const bool pass=legacy.valid&&legacy.startBlock<freshBlock&&legacy.targetMs>650&&legacy.pairedMarkers==0
+            &&guarded.valid&&guarded.startBlock>=freshBlock&&guarded.startBlock<freshBlock+16
+            &&expected(guarded.targetMs,39)&&expected(guarded.settledMs,39)&&guarded.pairedMarkers>=480
+            &&healthy.valid&&healthy.startBlock<16&&expected(healthy.targetMs,39)&&healthy.pairedMarkers>=480
+            &&manual.valid&&manual.startBlock<16&&expected(manual.targetMs,55)
+            &&off.valid&&off.startBlock<16&&expected(off.targetMs,0);
+        std::cout<<(pass?"PASS ":"FAIL ")<<"PS5 audio startup timing and stereo PCM\n";
         return pass?0:1;
     }
     const bool longOutage=argc>=2&&std::string_view(argv[1])=="--long-endpoint-loss";

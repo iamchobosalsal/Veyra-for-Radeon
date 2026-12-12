@@ -24,7 +24,7 @@ int main(int argc,char** argv){try{
             std::copy(rgb.begin(),rgb.end(),p);p[3]=.375f;
         }return data;
     };
-    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false,float sourceToneWeight=0,bool limitHighlights=false){
+    auto run=[&](const auto& a,const auto& b,bool preserveReconstruction=false,float sourceToneWeight=0,bool limitHighlights=false,float finish=0){
         uploadInput.write(a.data());uploadNeural.write(b.data());host.begin();
         states.transition(host.list.Get(),input.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadInput.copy(host.list.Get(),input.Get(),true);
         states.transition(host.list.Get(),neural.Get(),D3D12_RESOURCE_STATE_COPY_DEST);uploadNeural.copy(host.list.Get(),neural.Get(),true);
@@ -35,6 +35,7 @@ int main(int argc,char** argv){try{
         policy[1]=sourceToneWeight;
         const uint32_t limit=limitHighlights?1u:0u;
         memcpy(&policy[2],&limit,sizeof(limit));
+        policy[3]=finish;
         pass.bind(host.list.Get(),policy.data(),gpuHandleOf(pass,0).ptr,gpuHandleOf(pass,2).ptr);
         host.list->Dispatch((w+15)/16,(h+15)/16,1);states.uavBarrier(host.list.Get(),output.Get());
         states.transition(host.list.Get(),output.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);read.copy(host.list.Get(),output.Get(),false);host.complete();
@@ -111,6 +112,35 @@ int main(int argc,char** argv){try{
     require(run(richer,originalSurface,false,0,true)==run(richer,originalSurface),"recursive highlight control changed negative shading");
     require(run(identity,identity,false,0,true)==identity,"existing highlights or dark marks changed");
     std::cout<<"PASS repeated broad highlights bounded with source detail and dark shading retained\n";
+    // Predict the next pass from a spatially varying third residual. An
+    // exposure shift alone cannot match both sides of this surface.
+    auto neutral = [&](float v) {
+        return image([=](unsigned,unsigned){return std::array{v*v,v*v,v*v};});
+    };
+    const auto reliefInput = neutral(.45f);
+    const auto reliefModel = image([](unsigned x,unsigned) {
+        const float v=x<88?.425f:.480f;
+        return std::array{v*v,v*v,v*v};
+    });
+    const auto third=run(reliefInput,reliefModel,false,0,true);
+    const auto half=run(reliefInput,reliefModel,false,0,true,.5f);
+    const auto finish=run(reliefInput,reliefModel,false,0,true,1);
+    for (unsigned x : {16u,160u}) {
+        const unsigned i=((h/2)*w+x)*4;
+        float a=std::sqrt(third[i]), b=std::sqrt(half[i]), c=std::sqrt(finish[i]);
+        const float ratio=(c-a)/(a-.45f);
+        require(ratio>.50f && ratio<1.05f,"unexpected final material response");
+        require(std::abs(b-.5f*(a+c))<.0001f,"material strength did not fade continuously");
+    }
+    require(run(identity,identity,false,0,true,1)==identity,"three-layer identity changed");
+    require(run(flat,change,false,0,false,1)==result,"unlimited path inherited SDR finish");
+    require(run(noise,cleaned,true,0,true,1)==cleaned,"earlier layer received final correction");
+    const auto shadowInput=neutral(.095f), shade=neutral(.050f);
+    require(run(shadowInput,shade,false,0,true,1)==run(shadowInput,shade,false,0,true),"extra shadow darkening");
+    const auto white=neutral(1.f), bright=neutral(.99f);
+    const auto crest=run(bright,white,false,0,true,1);
+    for (float v:crest) require(v>=0.f && v<=1.f,"extra highlight outside SDR");
+    std::cout<<"PASS three-layer relief, strength, shadow and range limits\n";
     const auto richerResult=run(originalSurface,richer,true);
     double requestedEnergy=0,publishedEnergy=0;
     for(unsigned y=0;y<h;++y)for(unsigned x=0;x<w;++x){
@@ -145,6 +175,26 @@ int main(int argc,char** argv){try{
             "shadow tone or fine model detail lost");
     require(run(sky,sky,true,1)==sky,"source-tone policy changed identity");
     std::cout<<"PASS broad SDR colour and shadow tone retained with fine source detail\n";
+    // A dim face under a streetlight, a dark eye and a black background.
+    // A second inference loses the eye, then a later one darkens the lit side.
+    auto nightScene = [&](bool reconstructed) {
+        return image([&](unsigned x, unsigned y) {
+            const bool eye = x >= 74 && x < 86 && y >= 51 && y < 60;
+            const float level = x < 24 ? 0.f : reconstructed ? .060f : eye ? .045f : .085f;
+            return std::array{level*level, level*level, level*level};
+        });
+    };
+    const auto night = nightScene(false);
+    require(run(night,night,true,1)==night,"night identity changed");
+    const auto nightPair = run(night,nightScene(true),true,1);
+    const auto nightThird = run(nightPair,nightScene(true),false,0,true);
+    const size_t pupil = (55*w+80)*4, cheek = (55*w+100)*4;
+    const float lit = std::sqrt(nightPair[cheek]);
+    require(nightPair[(55*w+10)*4]==0.f && lit>.105f && lit<.152f,
+            "dark surface was crushed or its black background lifted");
+    require(lit-std::sqrt(nightPair[pupil])>.04f,"shadow fill flattened the eye");
+    require(std::sqrt(nightThird[cheek])>lit-.016f,"third layer repainted low-light shading");
+    std::cout<<"PASS night contrast and later-layer shadow protection\n";
     // Over a smooth captured surface, a second inference can add dark and
     // coloured flecks. Compare its output with the same broad light and no
     // flecks. A real source edge in the middle of the panel must survive.
@@ -234,6 +284,93 @@ int main(int argc,char** argv){try{
                                 -std::sqrt(shoulderLight[(56*w+15)*4]);
     require(shoulderContrast>.038f,"broad surface highlight flattened with ambient cast");
     std::cout<<"PASS broad SDR surface highlight contrast="<<shoulderContrast<<'\n';
+    // Give the model the same neutral offset everywhere. Only the captured
+    // curvature and colour can distinguish the soft diffuse patch from the
+    // reflection; a global grade would give all three the same response.
+    auto materialScene = [&](bool paint, float offset) {
+        return image([&](unsigned x, unsigned y) {
+            auto lobe = [&](float cx) {
+                const float dx = float(x) - cx, dy = float(y) - 56.f;
+                return std::exp(-(dx*dx + dy*dy) / (2.f*13.f*13.f));
+            };
+            const float light = .115f * (lobe(118.f) - lobe(55.f));
+            const float r = (paint ? .18f : .42f) + light + offset;
+            const float g = (paint ? .30f : .32f) + light + offset;
+            const float b = (paint ? .46f : .27f) + light + offset;
+            return std::array{r*r,g*g,b*b};
+        });
+    };
+    for (bool paint : {false,true}) {
+        const auto src = materialScene(paint,0);
+        const auto output = run(src,materialScene(paint,.022f),true,1);
+        auto response = [&](unsigned x, unsigned y) {
+            const size_t i = (y*w+x)*4;
+            return std::sqrt(output[i+1]) - std::sqrt(src[i+1]);
+        };
+        const float ambient = response(7,6);
+        const float shade = response(61,57) - ambient;
+        const float peak = response(124,57) - ambient;
+        std::cout<<"MATERIAL paint="<<paint<<" shadow="<<shade<<" crest="<<peak<<'\n';
+        if (paint) {
+            require(peak>.006f && peak<.065f,"paint lost the supported reflection or added excessive gloss");
+            require(std::abs(shade)<.006f,"paint acquired a diffuse shadow wash");
+        } else {
+            require(shade>.009f && shade<.075f,"diffuse shadow fill missing or excessive");
+            require(peak<-.003f && peak>-.045f,"soft diffuse crest did not roll off");
+        }
+    }
+    // A textured surface with a directional specular band. Both inputs have
+    // the same mean. A tone-only adjustment cannot recover this contrast.
+    auto directional = [&](float amplitude, float phase) {
+        return image([&](unsigned x,unsigned y) {
+            float bevel = std::sin((float(x)+phase)*6.2831853f/32.f);
+            float grain = .009f*std::cos((float(x+y)+phase)*6.2831853f/6.f);
+            float v = amplitude*bevel + grain;
+            return std::array{(.49f+v)*(.49f+v),(.38f+v)*(.38f+v),(.30f+v)*(.30f+v)};
+        });
+    };
+    const auto glints = run(directional(.036f,0),directional(.073f,0),true,1);
+    const auto moved = run(directional(.036f,1),directional(.073f,1),true,1);
+    float meanGreen=0, relief=0, drift=0;
+    for(unsigned x=48;x<112;++x) {
+        unsigned i=(w*55+x)*4+1;
+        float g=std::sqrt(glints[i]);
+        meanGreen+=g/64.f;
+        relief+=g*std::sin(float(x)*6.2831853f/32.f)/32.f;
+        drift=std::max(drift,std::abs(moved[i]-glints[i+4]));
+    }
+    std::cout<<"MATERIAL relief="<<relief<<" mean="<<meanGreen<<" drift="<<drift<<'\n';
+    require(relief>.050f && relief<.085f,"directional reflection lost or overdriven");
+    require(std::abs(meanGreen-.38f)<.010f,"material detail changed overall exposure");
+    require(drift<1e-5f,"material response changed across a one-pixel shift");
+    std::cout<<"PASS material relief, exposure and translation\n";
+    // A narrow light strip interrupted by a dark pupil has structure on both
+    // sides. A second model can paint them almost the same colour in shadow.
+    auto eyeChart = [&](bool model, unsigned shift) {
+        return image([&](unsigned x, unsigned y) {
+            float dx = float(x) - 84.f - shift, dy = float(y) - 56.f;
+            float mark = (std::abs(dx) <= 14 && std::abs(dy) <= 3) ? .105f : 0.f;
+            if (dx*dx + dy*dy < 13.f) mark -= .165f;
+            if (dx == 32 && dy == 0) mark = .12f;
+            float v = model ? .27f + .12f*mark : .24f + mark;
+            return std::array{v*v,v*v,v*v};
+        });
+    };
+    auto renderEye = [&](unsigned shift) {
+        return run(eyeChart(false,shift), eyeChart(true,shift), true, 1);
+    };
+    const auto eye = renderEye(0);
+    const auto shiftedEye = renderEye(1);
+    auto eyeLevel = [&](unsigned x) { return std::sqrt(eye[(56*w+x)*4]); };
+    float eyeContrast = eyeLevel(91) - eyeLevel(84);
+    float isolatedSpeck = eyeLevel(116) - eyeLevel(125);
+    std::cout << "CONTOUR eye=" << eyeContrast << " isolated=" << isolatedSpeck << '\n';
+    require(eyeContrast > .115f, "stack erased the captured dark-to-light landmark");
+    require(isolatedSpeck < .75f*.12f, "landmark protection restored an isolated noise sample");
+    for (unsigned y=43; y<h-43; ++y) for (unsigned x=44; x<w-43; ++x) {
+        require(std::abs(eye[(y*w+x-1)*4]-shiftedEye[(y*w+x)*4])<1e-6f,
+                "source-anchored landmark drifted across tile boundaries");
+    }
     // Fourfold contrast is an adversarial reconstruction, unlike the modest
     // aligned enhancement below. Bound it instead of requiring all new detail
     // to be removed: retain >=80% of existing contrast and reject >=5/6 of

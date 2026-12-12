@@ -1,7 +1,16 @@
 // QML bridge: Preferences responsibilities.
 #include "../QmlPlayerBridge_p.h"
+#include "veyra/ui/InterfaceRenderer.h"
+#include "../LoginStartup.h"
+#include "../GameSubController.h"
+#include "../GameSubSubtitlePolicy.h"
+#include "../LiveTranslation.h"
+#include <QColor>
+#include <QWindow>
 #include "veyra/ngx/AnrProvider.h"
 #include "veyra/gfx/AmfFrcBackend.h"
+#include "veyra/gfx/RifeDmlBackend.h"
+#include "veyra/pipeline/VfgAmdDmlBackend.h"
 #include "veyra/ui/UpdateChecker.h"
 
 namespace veyra::ui {
@@ -79,17 +88,29 @@ QVariantList QmlPlayerBridge::readComponentList() const {
     // Read from the runtime manifest the build produces rather than a list written
     // by hand here, so the page cannot claim a component the package lacks.
     QVariantList out;
-    const auto anrDirectory=ngx::AnrProvider::directory(runtime::localRuntimeDirectory().wstring());
-    out<<QVariantMap{{"name",QStringLiteral("ANR FG")},{"detail",QString::fromStdWString(anrDirectory)},
-        {"loaded",ngx::AnrProvider::available(runtime::localRuntimeDirectory().wstring())},{"experimental",true}};
+    const auto runtimeRoot = runtime::localRuntimeDirectory().wstring();
+    const bool anrInstalled = ngx::AnrProvider::available(runtimeRoot);
+    const auto anrDirectory = anrInstalled ? ngx::AnrProvider::directory(runtimeRoot) :
+        (ngx::AnrProvider::downloadRoot() / ngx::AnrProvider::downloadVersion).wstring();
+    out<<QVariantMap{{"id",QStringLiteral("anr")},{"name",QStringLiteral("ANR FG")},
+        {"detail",QString::fromStdWString(anrDirectory)},{"loaded",anrInstalled},{"experimental",true}};
     // AMD FRC: the AMF runtime of the AMD driver, never shipped with Veyra.
     wchar_t systemDirectory[MAX_PATH]{};GetSystemDirectoryW(systemDirectory,MAX_PATH);
     out<<QVariantMap{{"name",QStringLiteral("AMD FRC (AMF)")},{"detail",QString::fromWCharArray(systemDirectory)+QStringLiteral("\\amfrt64.dll")},
         {"loaded",gfx::AmfFrcBackend::runtimeInstalled()}};
+    // RIFE: ONNX Runtime + DirectML and RIFE models (on-demand download or runtime/rife).
+    const bool rifeInstalled = gfx::RifeDmlBackend::runtimeInstalled();
+    out<<QVariantMap{{"id",QStringLiteral("rife")},{"name",QStringLiteral("RIFE (ONNX Runtime DirectML)")},
+        {"detail",QString::fromStdWString((rifeInstalled ? gfx::RifeDmlBackend::runtimeDirectory() : gfx::RifeDmlBackend::downloadRoot()).wstring())},
+        {"loaded",rifeInstalled},{"experimental",true}};
     const auto vfgDirectory=pipeline::VfgBackend::runtimeDirectory(runtime::localRuntimeDirectory().wstring());
     const bool vfgAvailable=pipeline::VfgBackend::runtimeAvailable(runtime::localRuntimeDirectory().wstring());
-    out<<QVariantMap{{"name",QStringLiteral("NVIDIA VFG")},{"detail",QString::fromStdWString(vfgDirectory)},
+    out<<QVariantMap{{"name",QStringLiteral("VFG (CUDA 原版)")},{"detail",QString::fromStdWString(vfgDirectory)},
         {"loaded",vfgAvailable},{"experimental",true}};
+    const auto amdVfgDirectory=pipeline::VfgAmdDmlBackend::runtimeDirectory(runtime::localRuntimeDirectory().wstring());
+    const bool amdVfgAvailable=pipeline::VfgAmdDmlBackend::runtimeAvailable(runtime::localRuntimeDirectory().wstring());
+    out<<QVariantMap{{"name",QStringLiteral("VFG (性能优化版 · DirectML)")},{"detail",QString::fromStdWString(amdVfgDirectory)},
+        {"loaded",amdVfgAvailable},{"experimental",true}};
     const auto manifest = runtime::localRuntimeDirectory() / L"release-runtime-manifest.json";
     QFile file(QString::fromWCharArray(manifest.c_str()));
     if (!file.open(QIODevice::ReadOnly)) {
@@ -141,14 +162,86 @@ void QmlPlayerBridge::copyDiagnostics() {
 
 // --- shell preferences (P4-f / P4-c / P4-d) --------------------------------
 QVariantMap QmlPlayerBridge::preferences() const { return impl_->prefs; }
+namespace {
+const std::filesystem::path& loginStartupExecutable() {
+    static const auto target = login_startup::executableForPlayer(wideOf(QCoreApplication::applicationFilePath()));
+    return target;
+}
+} // namespace
+
+bool QmlPlayerBridge::launchAtLogin() const {
+    const auto command = login_startup::commandFor(loginStartupExecutable());
+    return login_startup::entryStatus(HKEY_CURRENT_USER, command) == ERROR_SUCCESS;
+}
+void QmlPlayerBridge::setLaunchAtLogin(bool enabled) {
+    const auto status = login_startup::setEnabled(HKEY_CURRENT_USER, loginStartupExecutable(), enabled);
+    veyra::log::info("ui-startup", std::format("launch at login={} status={}", enabled, status));
+    if (status == ERROR_ALREADY_EXISTS)
+        emit notice(tr("Veyra 启动项已指向其他位置。请先移除原来的启动项。"), true);
+    else if (status != ERROR_SUCCESS)
+        emit notice(tr("没能更改 Windows 启动项（错误 %1）").arg(status), true);
+    emit launchAtLoginChanged();
+}
+namespace {
+bool isGpuPriorityMode(const QString& mode) {
+    return mode == QLatin1String("auto") || mode == QLatin1String("normal") ||
+           mode == QLatin1String("high") || mode == QLatin1String("realtime");
+}
+// Auto uses High in a window. The engine gates its fullscreen Realtime request
+// on direct presentation and GPU headroom (issue #437).
+gfx::GpuPriority automaticGpuPriority(bool fullscreen) {
+    return fullscreen ? gfx::GpuPriority::Realtime : gfx::GpuPriority::High;
+}
+} // namespace
+
+QString QmlPlayerBridge::gpuPriorityMode() const {
+    const auto mode = impl_->prefString("gpuPriority");
+    return isGpuPriorityMode(mode) ? mode : QStringLiteral("realtime");
+}
+void QmlPlayerBridge::applyAutomaticGpuPriority() {
+    if (gpuPriorityMode() != QLatin1String("auto")) return;
+    const auto target = automaticGpuPriority(impl_->presentation.fullscreen);
+    const auto current = gfx::gpuPriorityStatus();
+    if (current.requested == target && current.automatic) return;
+    gfx::requestGpuPriority(target, true);
+    emit preferencesChanged();
+}
 QString QmlPlayerBridge::gpuPriorityStatus() const {
     const auto status=gfx::gpuPriorityStatus();
+    const bool automatic=gpuPriorityMode()==QLatin1String("auto");
     const auto name=[](int priority){return priority==5?tr("实时"):priority==4?tr("高"):tr("普通");};
-    if(status.state==gfx::GpuPriorityState::Pending)return tr("创建显卡会话后生效");
+    if(status.state==gfx::GpuPriorityState::Pending)return automatic?tr("自动（窗口高 · 全屏实时），创建显卡会话后生效"):tr("创建显卡会话后生效");
     if(status.state==gfx::GpuPriorityState::Unavailable)return tr("系统不支持调整 GPU 优先级");
     if(status.state==gfx::GpuPriorityState::Rejected)return tr("系统未接受设置，当前：%1").arg(status.actual<0?tr("未知"):name(status.actual));
-    if(status.capped)return tr("已生效：%1（抖音直播伴侣运行中，暂不使用实时）").arg(name(status.actual));
-    return tr("已生效：%1").arg(name(status.actual));
+    const QString actualText=status.actual<0?tr("未知"):name(status.actual);
+    if(status.computeCapped)return tr("已生效：%1（AMD 计算兼容）").arg(actualText);
+    if(status.coRunningCapped){
+        const auto obsRaw=impl_->prefString("obsCompat").toStdString();
+        const auto obsLegacy=impl_->prefs.value(QStringLiteral("obsGameCapture"));
+        const auto obsMode=obsCompatibilityMode(obsRaw,obsLegacy.isValid()?std::optional(obsLegacy.toBool()):std::nullopt);
+        const bool obsPriorityCapped=obsMode==ObsCompatibility::On||(obsCompatibilityEnabled(obsMode,impl_->obsRunning)&&automatic);
+        if(impl_->liveCompanionCap&&obsPriorityCapped)return tr("已生效：%1（OBS 兼容 · 抖音直播伴侣）").arg(actualText);
+        if(obsPriorityCapped)return tr("已生效：%1（OBS 兼容）").arg(actualText);
+        if(impl_->liveCompanionCap)return tr("已生效：%1（抖音直播伴侣）").arg(actualText);
+        if(automatic&&impl_->gameSubGpuPriorityCap)return tr("已生效：%1（游戏字幕显示保护）").arg(actualText);
+        return tr("已生效：%1（外部程序兼容限制）").arg(actualText);
+    }
+    if(status.overloadCapped&&status.actual>=0&&status.actual<5){
+        const QString reason=status.overloadReason==gfx::GpuPriorityHoldReason::ScanoutWait?tr("上屏等待偏高")
+            :status.overloadReason==gfx::GpuPriorityHoldReason::DwmComposition?tr("检测到系统合成")
+            :tr("显卡持续满载");
+        return tr("自动 · 当前全屏（%1，%2）").arg(actualText,reason);
+    }
+    if(automatic&&impl_->presentation.fullscreen&&status.autoHeld){
+        const QString reason=status.autoHoldReason==gfx::GpuPriorityHoldReason::DwmComposition?tr("检测到系统合成")
+            :status.autoHoldReason==gfx::GpuPriorityHoldReason::WindowOccluded?tr("窗口被遮挡")
+            :status.autoHoldReason==gfx::GpuPriorityHoldReason::ScanoutWait?tr("上屏等待偏高")
+            :tr("等待确认直出全屏");
+        return tr("自动 · 当前全屏（%1，%2）").arg(actualText,reason);
+    }
+    if(automatic&&impl_->presentation.fullscreen)return tr("自动 · 当前全屏（%1）").arg(actualText);
+    if(automatic)return tr("自动 · 当前窗口（%1，窗口模式）").arg(actualText);
+    return tr("已生效：%1").arg(actualText);
 }
 bool QmlPlayerBridge::enhancementPrewarmAvailable() const {
     // PreviewGpuSession::prepare refuses RTX 30/40 (patched FG sessions keep the
@@ -158,12 +251,15 @@ bool QmlPlayerBridge::enhancementPrewarmAvailable() const {
 }
 void QmlPlayerBridge::scheduleEnhancementPrewarm(){
     QTimer::singleShot(2000,this,[this]{
-        if(!impl_->prefBool("prewarmEnhancement",false)||!enhancementPrewarmAvailable()||impl_->openingSource||impl_->snapshot.running||!impl_->engine.idle())return;
-        if(engine::runtimeOrder(impl_->activeRuntime()))return;
+        const bool full=impl_->prefBool("prewarmEnhancement",false),core=impl_->prefBool("prewarmNgxCore",false);
+        if((!full&&!core)||!enhancementPrewarmAvailable()||impl_->openingSource||impl_->snapshot.running||!impl_->engine.idle())return;
         const auto saved=impl_->prefs.value(QStringLiteral("lastSourceExtent")).toMap();
         const auto width=saved.value("width",1920).toUInt(),height=saved.value("height",1080).toUInt();
         const bool valid=width>=64&&height>=64&&width<=3840&&height<=2160;
-        impl_->engine.prewarmEnhancement(impl_->facade.pendingSettings(),valid?width:1920,valid?height:1080);
+        const auto settings=impl_->facade.pendingSettings();
+        const bool queued=full&&!engine::runtimeOrder(impl_->activeRuntime())&&
+            impl_->engine.prewarmEnhancement(settings,valid?width:1920,valid?height:1080);
+        if(!queued&&core)impl_->engine.prewarmEnhancement(settings,valid?width:1920,valid?height:1080,true);
     });
 }
 void QmlPlayerBridge::rememberWindowSize(int width, int height) {
@@ -174,6 +270,42 @@ void QmlPlayerBridge::rememberWindowSize(int width, int height) {
     impl_->prefs[QStringLiteral("lastWindow")] = v;
     if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "last window size not saved");
 }
+namespace {
+QString displayInterfaceId(const QScreen* screen, QString* description = nullptr) {
+    if (!screen || QGuiApplication::platformName() != QLatin1String("windows")) return {};
+    // Qt's Windows backend keeps the virtual desktop origin in native pixels
+    // even when a screen's logical size is scaled.
+    const auto origin = screen->geometry().topLeft();
+    const auto monitor = MonitorFromPoint(POINT{origin.x(), origin.y()}, MONITOR_DEFAULTTONULL);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (!monitor || !GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info)) ||
+        info.rcMonitor.left != origin.x() || info.rcMonitor.top != origin.y()) return {};
+    QString id;
+    for (DWORD index = 0; ; ++index) {
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (!EnumDisplayDevicesW(info.szDevice, index, &device, EDD_GET_DEVICE_INTERFACE_NAME)) break;
+        if (!(device.StateFlags & DISPLAY_DEVICE_ACTIVE) || !device.DeviceID[0]) continue;
+        const auto candidate = QString::fromWCharArray(device.DeviceID).toCaseFolded();
+        // Mirrored monitors share a desktop rectangle. Do not save an arbitrary
+        // physical output picked by the order of the native enumeration.
+        if (!id.isEmpty() && id != candidate) return {};
+        id = candidate;
+        if (description) *description = QString::fromWCharArray(device.DeviceString).trimmed();
+    }
+    return id;
+}
+
+QScreen* findFullscreenDisplay(const QString& id) {
+    if (id.isEmpty()) return nullptr;
+    for (auto* screen : QGuiApplication::screens()) {
+        if (displayInterfaceId(screen) == id) return screen;
+    }
+    return nullptr;
+}
+}
+
 QRect QmlPlayerBridge::screenAvailableAt(int x, int y) const {
     QScreen* screen = QGuiApplication::screenAt(QPoint(x, y));
     if (!screen) screen = QGuiApplication::primaryScreen();
@@ -184,6 +316,61 @@ QRect QmlPlayerBridge::launchScreenAvailable() const {
     return screenAvailableAt(at.x(), at.y());
 }
 
+QVariantList QmlPlayerBridge::fullscreenDisplays() const {
+    QVariantList displays;
+    for (const auto* screen : QGuiApplication::screens()) {
+        QString description;
+        const auto id = displayInterfaceId(screen, &description);
+        if (id.isEmpty()) continue;
+        // Model names can repeat. The position disambiguates the labels while
+        // the per-target Windows device interface is the saved choice.
+        const auto bounds = screen->geometry();
+        const auto size = bounds.size() * screen->devicePixelRatio();
+        auto name = screen->name();
+        if ((name.isEmpty() || name.startsWith(QStringLiteral("\\\\.\\"))) && !description.isEmpty()) name = description;
+        auto label = QStringLiteral("%1 · %2×%3 · %4 Hz · (%5, %6)")
+            .arg(name).arg(size.width()).arg(size.height()).arg(qRound(screen->refreshRate()))
+            .arg(bounds.x()).arg(bounds.y());
+        displays.append(QVariantMap{{"id", id}, {"label", std::move(label)}});
+    }
+    return displays;
+}
+
+QString QmlPlayerBridge::fullscreenDisplayId(QObject* object) const {
+    const auto* window = qobject_cast<QWindow*>(object);
+    return window ? displayInterfaceId(window->screen()) : QString{};
+}
+
+bool QmlPlayerBridge::placeFullscreenWindow(QObject* object, const QString& display, const QRect& restoreGeometry) const {
+    auto* window = qobject_cast<QWindow*>(object);
+    if (!window || window->visibility() == QWindow::FullScreen) return false;
+    const bool restoring = restoreGeometry.isValid();
+    auto* target = findFullscreenDisplay(display);
+    auto* current = window->screen();
+    if (!QGuiApplication::screens().contains(current)) current = nullptr;
+    if (!target && restoring) target = QGuiApplication::screenAt(restoreGeometry.center());
+    if (!target && restoring) target = current ? current : QGuiApplication::primaryScreen();
+    if (!target) return false;
+
+    if (current != target) {
+        // Setting a screen outside the current virtual desktop can recreate
+        // the top-level native window, dropping the existing video child.
+        if (current && !current->virtualSiblings().contains(target)) return false;
+        window->setScreen(target);
+    }
+    if (restoring) {
+        const auto area = target->availableGeometry();
+        const int width = std::min(restoreGeometry.width(), area.width());
+        const int height = std::min(restoreGeometry.height(), area.height());
+        const int x = std::clamp(restoreGeometry.x(), area.x(), area.x() + area.width() - width);
+        const int y = std::clamp(restoreGeometry.y(), area.y(), area.y() + area.height() - height);
+        window->setGeometry(x, y, width, height);
+    } else {
+        window->setPosition(target->geometry().topLeft());
+    }
+    return true;
+}
+
 bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
     if(key==QLatin1String("blackmagicNativeCapture")){
         if(captureQueryBusy()){emit notice(tr("请等待采集设备查询完成后再切换接口"),true);return false;}
@@ -192,8 +379,20 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
     static const QHash<QString, std::pair<int, int>> ranges{
         {"subtitleSize", {16, 56}}, {"subtitleFont", {0, 5}}, {"subtitleOutline", {0, 3}},
         {"subtitleMargin", {0, 240}}, {"subtitleLines", {0, 8}},
+        {"gameSubOffsetMs", {-gameSubOffsetLimitMs, gameSubOffsetLimitMs}}, {"gameSubDisplayMode", {0, 2}},
+        {"gameSubSize", {0, 2}}, {"gameSubPosition", {0, 2}},
+        {"gameSubNpcMode", {0, 1}},
+        {"gameSubRadioEnabled", {0, 1}}, {"gameSubNpcEnabled", {0, 1}}, {"gameSubPoliceEnabled", {0, 1}},
+        {"gameSubPoliceDisplayMode", {0, 1}},
+        {"gameSubPolicePosition", {0, 1}},
+        {"gameSubLyricsSize", {0, 2}}, {"gameSubLyricsEnabled", {0, 1}}, {"gameSubLyricsPosition", {0, 3}},
+        {"liveSubtitlePosition", {0, 1}}, {"liveSubtitleX", {0, 100}}, {"liveSubtitleY", {0, 100}},
+        {"liveSubtitleSize", {0, 56}}, {"liveSubtitleShadow", {-1, 8}}, {"liveSubtitleLines", {0, 3}},
         // 列表模式 parameter panel width (ProPage splitter); QML clamps it to the window.
         {"listInspectorWidth", {376, 4000}},
+        {"controllerPanelWidth", {380, 520}},
+        {"playlistWidth", {420, 1600}},
+        {"playlistHeight", {320, 1400}},
         // Network sources (#48): seconds to collect before the first picture; -1 follows the buffer level.
         {"networkPrebuffer", {-1, 60}},
         {"networkTimeshift", {0, 600}},
@@ -203,22 +402,39 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
         {"recordFps", {0, 240}},
         {"recordSplitSeconds", {0, 86400}},
         {"recordSplitMiB", {0, 1048576}},
+        // 设置 → 播放 → 二次编码: 0 off, 1 quarter-resolution first pass, 2 full.
+        {"recordMultipass", {0, 2}},
         {"virtualCameraFps", {0, 120}},
+        {"fullscreenFrameStatsCorner", {0, 3}},
         // Instant replay (#103): seconds the buffer keeps.
-        {"replaySeconds", {15, 600}}};
-    static const QStringList flags{"recordHevc", "recordAudio", "recordMic", "recordMicTrack", "replayEnabled", "subtitleEnabled", "subtitleBackground", "subtitleFit",
-                                   "subtitleSecondLanguage", "audioForceStereo", "captureAudioMonitor", "holdCompare",
-                                   "magewellLowLatency", "blackmagicNativeCapture", "captureShowAllFrameRates", "cinePillHidden", "exportStopsPlayback", "obsGameCapture", "autoResume", "fullscreenMemoryProtection", "prewarmEnhancement", "hdrFgCompatibility", "computeOnMonitorGpu", "deinterlace", "networkAutoReconnect",
+        {"replaySeconds", {15, 600}},
+        {"vfgFlowResolution", {540, 1080}},
+        {"vfgHighFlowResolution", {384, 540}},
+        {"vsrStrength", {0, 100}},
+        {"nisSharpness", {0, 100}}};
+    static const QStringList flags{"gameSubEnabled", "recordHevc", "recordCfr", "recordAudio", "recordGameSubHud", "virtualCameraSubtitles", "recordMic", "recordMicTrack", "replayEnabled", "subtitleEnabled", "subtitleBackground", "subtitleFit",
+                                   "subtitleSecondLanguage", "audioForceStereo", "captureAudioMonitor", "captureHdmiPassthrough", "holdCompare",
+                                   "magewellLowLatency", "blackmagicNativeCapture", "captureShowAllFrameRates", "cinePillHidden", "exportStopsPlayback", "obsGameCapture", "autoResume", "startFullscreen", "fullscreenMemoryProtection", "prewarmEnhancement", "prewarmNgxCore", "processAtDisplaySize", "hdrFgCompatibility", "computeOnMonitorGpu", "deinterlace", "networkAutoReconnect",
                                    // 设置 → 外观 → 启动动画 / 启动音乐 / 剔除遮罩（2.1.9）
-                                   "introAnimation", "introMusic", "exclusionOverlay"};
+                                   "introAnimation", "introMusic", "exclusionOverlay", "fullscreenFrameStats",
+                                   "sourcePresetMemory", "playlistPinned", "fgBorderGuard", "fgAntiFlicker", "amdFlowPyramid", "amdFlowObject",
+                                   "vfgPerfOptimized", "fsr4Win10Unlock", "autoWindowsHdr", "proMetersCollapsed",
+                                   // Node canvas: left-drag pan for a keyboard or trackpad with no middle button.
+                                   "nodeHandPan"};
     QVariant stored;
     if (ranges.contains(key)) {
         bool ok = false; const int n = value.toInt(&ok);
         const auto [low, high] = ranges.value(key);
         if (!ok || n < low || n > high) return false;
+        if (key == QLatin1String("liveSubtitleSize") && n != 0 && n < 16) return false;
         stored = n;
     } else if (flags.contains(key)) {
         stored = value.toBool();
+    } else if (key == QLatin1String("liveSubtitleColor")) {
+        const auto valueText = value.toString().trimmed();
+        const auto color = QColor::fromString(valueText);
+        if (!color.isValid() || valueText.size() != 7 || !valueText.startsWith(u'#')) return false;
+        stored = color.name(QColor::HexRgb);
     } else if (key == QLatin1String("nrResidualView") || key == QLatin1String("nrCorrectionView")) {
         const auto view = value.toString();
         if (view != QLatin1String("web") && view != QLatin1String("list")) return false;
@@ -227,6 +443,10 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
         const QString dir = value.toString();
         if (!dir.isEmpty() && !QFileInfo(dir).isDir()) { emit notice(tr("截图目录不存在：%1").arg(dir), true); return false; }
         stored = dir;
+    } else if (key == QLatin1String("hdrScreenshotMode")) {
+        const QString mode = value.toString();
+        if (mode != QLatin1String("sdr") && mode != QLatin1String("both") && mode != QLatin1String("hdr")) return false;
+        stored = mode;
     } else if (key == QLatin1String("recordDir")) {
         const QString dir = value.toString();
         if (!dir.isEmpty() && !QFileInfo(dir).isDir()) { emit notice(tr("录制目录不存在：%1").arg(dir), true); return false; }
@@ -244,9 +464,9 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
         if (!ok || !(qFuzzyCompare(v, 1.0) || qFuzzyCompare(v, 0.1) || qFuzzyCompare(v, 0.01))) return false;
         stored = v;
     } else if (key == QLatin1String("palette")) {
-        // 设置 → 外观 → 界面配色 (Theme.qml): 日落 or the original 经典 palette.
+        // 设置 → 外观 → 界面配色 (Theme.qml): classic (default), light, or dusk.
         const QString v = value.toString();
-        if (v != QLatin1String("dusk") && v != QLatin1String("classic")) return false;
+        if (v != QLatin1String("classic") && v != QLatin1String("light") && v != QLatin1String("dusk")) return false;
         stored = v;
     } else if (key == QLatin1String("accent")) {
         const QString v = value.toString();
@@ -260,6 +480,11 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
         bool ok = false; const int n = value.toInt(&ok);
         if (!ok || (n != 0 && n != 100 && n != 125 && n != 150)) return false;
         stored = n;
+    } else if (key == QLatin1String("obsCompat")) {
+        // 设置 → 直播 / OBS 兼容 (O1); also read by main.cpp before Qt starts.
+        const QString v = value.toString();
+        if (v != QLatin1String("auto") && v != QLatin1String("on") && v != QLatin1String("off")) return false;
+        stored = v;
     } else if (key == QLatin1String("overlayCompat")) {
         // 设置 → 监控软件兼容; read by main.cpp before Qt starts.
         const QString v = value.toString();
@@ -271,9 +496,13 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
         if (v != QLatin1String("software") && v != QLatin1String("gpu")) return false;
         stored = v;
     } else if (key == QLatin1String("gpuPriority")) {
-        const QString v=value.toString();
-        if(v!=QLatin1String("normal")&&v!=QLatin1String("high")&&v!=QLatin1String("realtime"))return false;
-        stored=v;
+        const QString v = value.toString();
+        if (!isGpuPriorityMode(v)) return false;
+        stored = v;
+    } else if (key == QLatin1String("presentScaling")) {
+        const QString v = value.toString();
+        if (v != QLatin1String("high") && v != QLatin1String("fast")) return false;
+        stored = v;
     } else if (key == QLatin1String("decode")) {
         const QString v = value.toString();
         if (v != QLatin1String("auto") && v != QLatin1String("software") && v != QLatin1String("hardware")) return false;
@@ -297,13 +526,17 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
         stored = name;
     } else if (key == QLatin1String("language")) {
         const QString v = value.toString();
-        static const QStringList languages{"auto", "zh-CN", "zh-TW", "en", "ja", "ko", "es", "fr", "de", "pt-BR", "ru"};
+        static const QStringList languages{"auto", "zh-CN", "zh-TW", "en", "ja", "ko", "es", "fr", "de", "pt-BR", "ru", "tr"};
         if (!languages.contains(v)) return false;
         stored = v;
     } else if (key == QLatin1String("monitorGpu")) {
         const QString v = value.toString();
         if (!v.isEmpty() && std::none_of(impl_->gpuAdapters.begin(), impl_->gpuAdapters.end(), [&](const auto& a) { return a.id == v; })) return false;
         stored = v;
+    } else if (key == QLatin1String("fullscreenDisplay")) {
+        const auto id = value.toString().trimmed().toCaseFolded();
+        if (!id.isEmpty() && !findFullscreenDisplay(id)) return false;
+        stored = id;
     } else if (key == QLatin1String("windowSize")) {
         const QString v = value.toString();
         static const QStringList sizes{"1280x800", "1600x1000", "1920x1200", "last"};
@@ -322,47 +555,131 @@ bool QmlPlayerBridge::setPreference(const QString& key, const QVariant& value) {
     }
     veyra::log::info("ui-prefs", std::format("{}={}", key.toStdString(), stored.toString().toStdString()));
     applyPreference(key);
+    updateGameSubGpuPriorityCap();
     emit preferencesChanged();
     return true;
 }
 void QmlPlayerBridge::applyPreference(const QString& key) {
+    if (key == QLatin1String("gameSubEnabled")) {
+        const bool enabled = impl_->prefBool("gameSubEnabled", false);
+        if (enabled) impl_->gameSubHudSourceChecked = false;
+        if (enabled == gameSubEnabled()) return;
+        const auto s = impl_->engine.snapshot();
+        if (enabled) liveTranslation_->setPlayback(s.sessionId, false, true);
+        gameSub_->setEnabled(enabled);
+        gameSub_->setPlaybackActive(enabled && gameSubPlaybackAllowed(s.running, s.image, s.failed,
+            impl_->openingSource, s.transport == engine::TransportState::Playing), s.sessionId);
+        return;
+    }
+    if (key == QLatin1String("gameSubNpcMode")) {
+        gameSub_->setNpcMode(gameSubNpcMode());
+        return;
+    }
+    if (key == QLatin1String("gameSubOffsetMs")) {
+        gameSub_->setOffsetMs(gameSubOffsetMs());
+        return;
+    }
+    const bool gameSubAppearanceChanged = key == QLatin1String("gameSubSize") || key == QLatin1String("gameSubPosition");
+    if (gameSubAppearanceChanged || key == QLatin1String("gameSubDisplayMode")) {
+        if (gameSubAppearanceChanged) gameSub_->setAppearance(impl_->gameSubAppearance());
+        if (gameSubEnabled()) drawSubtitleOverlay();
+        return;
+    }
+    if (key == "audioDevice") sink::setPreferredRenderEndpoint(impl_->prefString("audioDevice").toStdWString());
+    if (key == "audioForceStereo" || key == "audioDevice" || key == "captureAudioMonitor" || key == "captureHdmiPassthrough") {
+        const bool downmix = impl_->prefBool("audioForceStereo", false);
+        sink::setForceStereoDownmix(downmix);
+        impl_->engine.hdmiBitstream().configure({
+            impl_->prefBool("captureHdmiPassthrough", false) && !downmix && impl_->prefBool("captureAudioMonitor", true),
+            impl_->prefString("audioDevice").toStdWString()});
+        emit audioDevicesChanged();
+    }
     if (key == QLatin1String("updateDownloadRoute")) {
         const auto route = portable::parseDownloadRoute(impl_->prefString("updateDownloadRoute"));
         static_cast<UpdateChecker*>(updates_)->setDownloadRoute(route.value_or(portable::DownloadRoute::GitHub));
         return;
     }
     if(key==QLatin1String("virtualCameraFps")&&virtualCameraEnabled())setVirtualCameraEnabled(true);
+    if(key==QLatin1String("virtualCameraSubtitles")){
+        const bool include=impl_->prefBool("virtualCameraSubtitles",true);
+        impl_->engine.setVirtualCameraIncludeOverlays(include);
+        const bool stillNeeded=(recording()||replayEnabled())&&impl_->prefBool("recordGameSubHud",true);
+        if(!include&&!stillNeeded){
+            impl_->captureSubtitleRasterizer.clearCache();
+            if(impl_->engine.captureOverlays().subtitles.serial()!=0)
+                impl_->engine.captureOverlays().subtitles.publish({});
+            if(!impl_->activeRecordingHudMailbox)impl_->recordingHud.reset();
+            if(impl_->engine.captureOverlays().gameSubHud.serial()!=0)
+                impl_->engine.captureOverlays().gameSubHud.publish({});
+        }
+        drawSubtitleOverlay();
+        emit virtualCameraChanged();
+        return;
+    }
+    if(key==QLatin1String("recordGameSubHud")){
+        syncReplay();
+        const bool stillNeeded=(virtualCameraEnabled()&&impl_->prefBool("virtualCameraSubtitles",true))
+            ||((recording()||replayEnabled())&&impl_->prefBool("recordGameSubHud",true));
+        if(!stillNeeded){
+            impl_->captureSubtitleRasterizer.clearCache();
+            if(impl_->engine.captureOverlays().subtitles.serial()!=0)
+                impl_->engine.captureOverlays().subtitles.publish({});
+            if(impl_->recordingHud)impl_->recordingHud.reset();
+            if(impl_->engine.captureOverlays().gameSubHud.serial()!=0)
+                impl_->engine.captureOverlays().gameSubHud.publish({});
+        }
+        drawSubtitleOverlay();
+        return;
+    }
     if(key==QLatin1String("captureAudioMonitor"))
         impl_->engine.setCaptureAudioMonitoring(impl_->prefBool("captureAudioMonitor",true));
     // The replay buffer re-arms with what a recording would use.
-    static const QStringList replayKeys{"replayEnabled", "replaySeconds", "recordBitrateMbps", "recordFps", "recordHevc",
-                                        "recordAudio", "recordMic", "recordMicDevice", "recordMicTrack"};
+    static const QStringList replayKeys{"replayEnabled", "replaySeconds", "recordBitrateMbps", "recordFps", "recordHevc", "recordCfr",
+                                        "recordAudio", "recordMic", "recordMicDevice", "recordMicTrack", "recordMultipass"};
     if (replayKeys.contains(key)) syncReplay();
     if(key==QLatin1String("hdrFgCompatibility")){
         impl_->presentation.hdrFgCompatibility=impl_->prefBool("hdrFgCompatibility",false);
         impl_->engine.requestPresentation(impl_->presentation);
         emit presentationChanged();
     }
+    if(key==QLatin1String("presentScaling")){
+        impl_->presentation.highQualityScaling=impl_->prefString("presentScaling")!=QLatin1String("fast");
+        impl_->engine.requestPresentation(impl_->presentation);
+        emit presentationChanged();
+    }
+    if(key==QLatin1String("prewarmNgxCore")){
+        impl_->engine.setNgxCorePrewarmEnabled(impl_->prefBool("prewarmNgxCore",false));
+        if(impl_->prefBool("prewarmNgxCore",false))scheduleEnhancementPrewarm();
+    }
     if(key==QLatin1String("prewarmEnhancement")){
         impl_->engine.setEnhancementPrewarmEnabled(impl_->prefBool("prewarmEnhancement",false));
         if(impl_->prefBool("prewarmEnhancement",false))scheduleEnhancementPrewarm();
     }
-    if(key==QLatin1String("gpuPriority")){
-        const auto value=impl_->prefString("gpuPriority");
-        // Unset means High (user default, 2026-11-13); saved choices stay explicit.
-        gfx::requestGpuPriority(value==QLatin1String("normal")?gfx::GpuPriority::Normal:
-                                value==QLatin1String("realtime")?gfx::GpuPriority::Realtime:gfx::GpuPriority::High);
+    if (key == QLatin1String("gpuPriority")) {
+        const auto mode = gpuPriorityMode();
+        const bool automatic = mode == QLatin1String("auto");
+        const auto priority = automatic ? automaticGpuPriority(impl_->presentation.fullscreen)
+            : mode == QLatin1String("normal") ? gfx::GpuPriority::Normal
+            : mode == QLatin1String("high") ? gfx::GpuPriority::High : gfx::GpuPriority::Realtime;
+        gfx::requestGpuPriority(priority, automatic);
     }
     if(key==QLatin1String("overlayCompat"))updateLiveCompanionCompat();
-    if(key==QLatin1String("fullscreenMemoryProtection")){impl_->engine.setFullscreenMemoryProtection(impl_->prefBool("fullscreenMemoryProtection",false));emit snapshotChanged();}
+    if(key==QLatin1String("obsCompat"))applyCoRunningCap();
+    if(key==QLatin1String("processAtDisplaySize"))impl_->engine.setDisplayProcessing(impl_->prefBool("processAtDisplaySize",false));
+    if(key==QLatin1String("fullscreenMemoryProtection")){impl_->engine.setFullscreenMemoryProtection(impl_->prefBool("fullscreenMemoryProtection",false));emit mediaStateChanged();emit snapshotChanged();}
+    if(key==QLatin1String("autoWindowsHdr"))syncAutoWindowsHdr(true);
+    if(key==QLatin1String("fullscreenFrameStats")||key==QLatin1String("fullscreenFrameStatsCorner")){
+        const auto corner=impl_->prefs.value(QStringLiteral("fullscreenFrameStatsCorner"),1).toInt();
+        impl_->engine.setFullscreenFrameStats(impl_->prefBool("fullscreenFrameStats",false)?std::clamp(corner,0,3):-1);
+    }
     if(key==QLatin1String("captureShowAllFrameRates"))emit captureChanged();
-    if (key == QLatin1String("audioDevice")) sink::setPreferredRenderEndpoint(impl_->prefString("audioDevice").toStdWString());
-    else if (key == QLatin1String("audioForceStereo")) sink::setForceStereoDownmix(impl_->prefBool("audioForceStereo", false));
     else if (key == QLatin1String("magewellLowLatency")) source::magewell::setLowLatencyPreference(impl_->prefBool("magewellLowLatency", false));
     else if (key == QLatin1String("blackmagicNativeCapture")) { if(impl_->captureListed)refreshCaptureDevices();emit captureChanged(); }
     else if (key == QLatin1String("language")) {
         const QString code = i18n::resolve(impl_->prefString("language"));
         if (!i18n::apply(code)) emit notice(tr("这个语言的翻译没有找到，界面保持简体中文"), true);
+        gameSub_->setTraditionalChinese(i18n::current() == QLatin1String("zh-TW"));
+        gameSub_->setSourceLabels(tr("电台:") + QChar(0x00a0), tr("播客:") + QChar(0x00a0));
         if (impl_->qmlEngine) {
             impl_->qmlEngine->setUiLanguage(i18n::current());
             impl_->qmlEngine->retranslate();
@@ -484,6 +801,11 @@ QVariantList QmlPlayerBridge::audioDevices() const {
     return out;
 }
 QString QmlPlayerBridge::audioOutputStatus() const {
+    const auto bitstream = impl_->engine.hdmiBitstream().state();
+    if (bitstream.status == sink::HdmiBitstreamStatus::Active) {
+        const auto format = tr("%1 码流直通").arg(QString::fromLatin1(sink::bitstreamKindName(bitstream.codec)));
+        return bitstream.endpoint.empty() ? format : QString::fromStdWString(bitstream.endpoint) + " · " + format;
+    }
     const auto& a = impl_->audioActive;
     if (!a.valid) return tr("尚未打开音频输出");
     QString text = QString::fromStdWString(a.name.empty() ? L"(未命名设备)" : a.name) + tr(" · %1 声道").arg(a.channels);
@@ -502,19 +824,37 @@ void QmlPlayerBridge::refreshAudioDevices() {
 namespace {
 const QVariantMap& shortcutDefaults() {
     // Screenshot was Ctrl+S before 2026-10-27; saved custom keys are kept.
-    static const QVariantMap d{{"playPause", "Space"}, {"fullscreen", "F"}, {"lock", "Ctrl+L"},
-                               {"hold", "V"}, {"screenshot", "F7"}, {"record", "F8"}, {"replay", "F9"}, {"toggleMode", "Tab"},
-                               {"gamePanel", "Home"}, {"gameExit", "Ctrl+Alt+Home"}};
+    static const QVariantMap d{
+        {"playPause", "Space"}, {"fullscreen", "F"}, {"lock", "Ctrl+L"},
+        {"hold", "V"}, {"screenshot", "F7"}, {"record", "F8"}, {"replay", "F9"},
+        {"fullscreenStats", "F10"}, {"toggleGameSub", "Shift+F7"}, {"toggleNpcMode", "Shift+F8"}, {"playlist", "Ctrl+P"}, {"toggleMode", "Tab"},
+        {"seekBack", "Left"}, {"seekForward", "Right"},
+        {"volumeUp", "Up"}, {"volumeDown", "Down"}, {"mute", "M"},
+        {"prevTrack", "PgUp"}, {"nextTrack", "PgDown"},
+        {"rotateVideo", "Ctrl+R"},
+        {"subtitleToggle", "B"}, {"subtitleDelayBack", "Z"}, {"subtitleDelayForward", "X"},
+        {"subtitleCyclePrimary", "T"}, {"subtitleCycleSecondary", "Y"},
+        {"openFile", "Ctrl+O"}, {"openUrl", "Ctrl+U"}, {"exportPage", "Ctrl+E"},
+        // Enhancement hotkeys. Ctrl+Alt keeps them off playback keys.
+        {"presetNext", "Ctrl+Alt+PgDown"}, {"presetPrev", "Ctrl+Alt+PgUp"},
+        {"fgMultiplierCycle", "Ctrl+Alt+G"}, {"fgToggle", "Ctrl+Alt+F"},
+        {"srToggle", "Ctrl+Alt+S"}, {"nrToggle", "Ctrl+Alt+N"}, {"compareToggle", "Ctrl+Alt+C"}
+    };
     return d;
 }
+// Typing into a text field (any Veyra window) never triggers a key action.
+bool textFocus() {
+    const QObject* focus = QGuiApplication::focusObject();
+    return focus && (focus->inherits("QQuickTextInput") || focus->inherits("QQuickTextEdit"));
 }
+}
+bool QmlPlayerBridge::textInputFocused() const { return textFocus(); }
 QVariantMap QmlPlayerBridge::shortcuts() const {
     QVariantMap out = shortcutDefaults();
     const auto custom = impl_->prefs.value("shortcuts").toMap();
     QStringList taken;
     for (auto it = custom.begin(); it != custom.end(); ++it)
         if (out.contains(it.key())) {
-            if ((it.key()=="gamePanel"||it.key()=="gameExit") && !ui::gameKey(QKeySequence(it.value().toString(),QKeySequence::PortableText)).vk) continue;
             out[it.key()] = it.value();
             taken << it.value().toString();
         }
@@ -524,10 +864,8 @@ QVariantMap QmlPlayerBridge::shortcuts() const {
         if (!custom.contains(it.key()) && taken.contains(it.value().toString())) it.value() = QString();
     return out;
 }
-void QmlPlayerBridge::applyGameHotkeys() {
+void QmlPlayerBridge::logShortcuts() {
     const auto keys = shortcuts();
-    const auto key = [&keys](const char* action) { return ui::gameKey(QKeySequence(keys.value(action).toString(), QKeySequence::PortableText)); };
-    impl_->game.setHotkeys(key("gamePanel"), key("gameExit"), key("screenshot"), key("record"), key("replay"));
     // At start and after every change: a field log then says which key each
     // action answers to (the 2026-11-08 recording report had no way to tell).
     const auto custom = impl_->prefs.value("shortcuts").toMap();
@@ -544,16 +882,11 @@ bool QmlPlayerBridge::setShortcut(const QString& action, const QString& sequence
     const QKeySequence seq(sequence, QKeySequence::PortableText);
     if (seq.isEmpty() || seq.count() != 1) { emit notice(tr("无效的按键"), true); return false; }
     const QString text = seq.toString(QKeySequence::PortableText);
-    if ((action=="gamePanel"||action=="gameExit") && !ui::gameKey(seq).vk) {
-        emit notice(tr("无效的按键"),true); return false;
-    }
-    if ((action=="gamePanel"||action=="gameExit") &&
-        (text=="Ctrl+Alt+Del"||text=="Alt+Tab"||text=="Alt+F4"||text=="Ctrl+Shift+Esc"||text=="Alt+Enter")) {
-        emit notice(tr("%1 已被固定功能占用").arg(text),true); return false;
-    }
-    // Keys the shell already owns cannot be taken over.
-    static const QStringList reserved{"Esc", "F11", "Left", "Right", "Up", "Down", "Ctrl+O", "Ctrl+E",
-                                      "B", "Z", "X", "T", "Y", "Shift+Z", "Shift+X", "Alt+Return"};
+    // Keys the shell already owns cannot be taken over, including its fixed
+    // Ctrl+Alt chords (controller panel, perf mark, stream stats, PS5 mic): a
+    // second Shortcut on the same sequence would make both ambiguous.
+    static const QStringList reserved{"Esc", "F11", "Home", "Shift+Z", "Shift+X", "Alt+Return", "Alt+Enter",
+                                      "Ctrl+Alt+F1", "Ctrl+Alt+M", "Ctrl+Alt+Shift+S", "Ctrl+Alt+Shift+M"};
     if (reserved.contains(text)) { emit notice(tr("%1 已被固定功能占用").arg(text), true); return false; }
     const auto current = shortcuts();
     for (auto it = current.begin(); it != current.end(); ++it)
@@ -566,7 +899,7 @@ bool QmlPlayerBridge::setShortcut(const QString& action, const QString& sequence
     impl_->prefs["shortcuts"] = custom;
     if (!impl_->savePrefs()) { impl_->prefs = previous; emit notice(tr("快捷键保存失败"), true); return false; }
     veyra::log::info("ui-prefs", std::format("shortcut {}={}", action.toStdString(), text.toStdString()));
-    applyGameHotkeys();
+    logShortcuts();
     emit preferencesChanged();
     return true;
 }
@@ -574,16 +907,65 @@ void QmlPlayerBridge::resetShortcuts() {
     const auto previous = impl_->prefs;
     impl_->prefs.remove("shortcuts");
     if (!impl_->savePrefs()) { impl_->prefs = previous; return; }
-    applyGameHotkeys();
+    logShortcuts();
     emit preferencesChanged();
 }
 bool QmlPlayerBridge::obsGameCaptureActive() const { return qApp && qApp->property("veyraObsGameCapture").toBool(); }
+bool QmlPlayerBridge::obsCompatActive() const { return impl_->obsCompatCap; }
+// O1 (deep-perf 2026-11-30). Measured 2026-11-29: with the GPU fully loaded, Veyra at the
+// Realtime class held other programs at 13-17 fps where High left them at 290-320; OBS
+// composes and encodes on the same GPU, so while streaming Veyra stays at High at most.
+// The cap is shared with the Douyin live companion rule (setGpuPriorityCap).
+void QmlPlayerBridge::applyCoRunningCap() {
+    const auto raw = impl_->prefString("obsCompat").toStdString();
+    const auto legacy = impl_->prefs.value(QStringLiteral("obsGameCapture"));
+    const auto mode = obsCompatibilityMode(raw, legacy.isValid()?std::optional(legacy.toBool()):std::nullopt);
+    const bool obs = obsCompatibilityEnabled(mode,impl_->obsRunning);
+    // Explicit obsCompat == "on" and Douyin live companion are hard compat caps;
+    // obsCompat == "auto" only caps automatic GPU priority, never a manual Realtime override.
+    const bool hardCap = impl_->liveCompanionCap || mode == ObsCompatibility::On;
+    const bool autoObsCap = mode == ObsCompatibility::Automatic && obs;
+    impl_->coRunningCapApplied = hardCap || autoObsCap;
+    gfx::setGpuPriorityCap(hardCap ? gfx::GpuPriority::High : gfx::GpuPriority::Realtime);
+    gfx::setGpuPriorityAutoCap(autoObsCap || impl_->gameSubGpuPriorityCap ? gfx::GpuPriority::High : gfx::GpuPriority::Realtime);
+    if(obs==impl_->obsCompatCap)return;
+    impl_->obsCompatCap=obs;
+    impl_->obsJudderSamples=0;
+    impl_->obsJudderHintShown=false;
+    veyra::log::info("gpu-priority",std::format("OBS compatibility active={} mode={} obsRunning={} hardCap={} autoCap={}",
+        obs,int(mode),impl_->obsRunning,hardCap?"High":"none",autoObsCap?"High":"none"));
+    const auto status = gfx::gpuPriorityStatus();
+    if(obs&&status.requested==gfx::GpuPriority::Realtime&&(mode==ObsCompatibility::On||status.automatic))
+        emit notice(tr("直播 / OBS 兼容：GPU 优先级最高用“高”，不用“实时”，避免 OBS 合成和编码掉帧"),false);
+    emit preferencesChanged();
+}
 bool QmlPlayerBridge::overlayCompatActive() const { return qApp && qApp->property("veyraOverlayCompat").toBool(); }
 bool QmlPlayerBridge::softwareUiActive() const { return qApp && qApp->property("veyraSoftwareUi").toBool(); }
 bool QmlPlayerBridge::rivaTunerRunning() const { return gfx::rivaTunerRunning(); }
 bool QmlPlayerBridge::presentationOverlayRunning() const {
     return gfx::rivaTunerRunning() || gfx::nvidiaOverlayRunning() || gfx::gamePPRunning() || gfx::douyinLiveCompanionRunning();
 }
+void QmlPlayerBridge::updateGameSubGpuPriorityCap() {
+    auto& i = *impl_;
+    const auto& s = i.snapshot;
+    const bool playing = gameSubPlaybackAllowed(s.running, s.image, s.failed, i.openingSource,
+                                                s.transport == engine::TransportState::Playing);
+    const bool automatic = gpuPriorityMode() == QLatin1String("auto");
+    const bool separateGpuOverlay =
+        (i.displayHud && i.displayHud->usesSeparateGpuDevice()) ||
+        (i.recordingHud && i.recordingHud->usesSeparateGpuDevice()) ||
+        (!softwareUiActive() && i.prefString("uiRenderer") == QLatin1String("gpu"));
+    const bool protect = gameSubProtectGpuPriority(automatic, gameSubEnabled(), playing,
+        i.prefInt("gameSubRadioEnabled",1)!=0, i.prefInt("gameSubNpcEnabled",1)!=0,
+        i.prefInt("gameSubLyricsEnabled",1)!=0, i.prefInt("gameSubPoliceEnabled",1)!=0,
+        separateGpuOverlay);
+    if (protect == i.gameSubGpuPriorityCap) return;
+    i.gameSubGpuPriorityCap = protect;
+    applyCoRunningCap();
+    veyra::log::info("gpu-priority",std::format("GameSub display automatic cap={} separateGpuOverlay={}",
+        protect?"High":"none", separateGpuOverlay));
+}
+
 // The field hangs with 抖音直播伴侣 (2026-10-15) came with this process at Realtime GPU
 // priority. OBS itself never asks for Realtime when hardware-accelerated GPU scheduling
 // is on (High instead, libobs-d3d11 set_priority); the same class is used here while
@@ -594,11 +976,11 @@ void QmlPlayerBridge::updateLiveCompanionCompat() {
                          && gfx::douyinLiveCompanionRunning();
     if (running == impl_->liveCompanionCap) return;
     impl_->liveCompanionCap = running;
-    gfx::setGpuPriorityCap(running ? gfx::GpuPriority::High : gfx::GpuPriority::Realtime);
+    applyCoRunningCap();
     const auto status = gfx::gpuPriorityStatus();
     veyra::log::warn("overlay-hooks", std::format("Douyin live companion {}: GPU priority cap={} requested={} actual={}",
         running ? "running" : "gone", running ? "high" : "none", int(status.requested), status.actual));
-    if (running && status.capped)
+    if (running && status.coRunningCapped)
         emit notice(tr("检测到抖音直播伴侣：GPU 优先级暂时从“实时”降为“高”，避免两个程序争用显卡时卡死；直播伴侣退出后自动恢复"), false);
     emit preferencesChanged();
 }
@@ -641,16 +1023,6 @@ bool QmlPlayerBridge::openSponsorLink(const QString& id) {
 QObject* QmlPlayerBridge::updates() const { return updates_; }
 bool QmlPlayerBridge::eventFilter(QObject* watched, QEvent* event) {
     const auto type = event->type();
-    if (watched == impl_->gameWindow && (type == QEvent::WinIdChange ||
-        (type == QEvent::PlatformSurface && static_cast<QPlatformSurfaceEvent*>(event)->surfaceEventType() ==
-                                          QPlatformSurfaceEvent::SurfaceCreated))) {
-        // Rebind after Qt's platform-window transition, never during teardown.
-        QMetaObject::invokeMethod(this, [this] {
-            if (!impl_->gameWindow || !impl_->gameWindow->handle()) return;
-            impl_->game.attach(reinterpret_cast<HWND>(impl_->gameWindow->winId()));
-            updateGameGeometry(); updateGameMode();
-        }, Qt::QueuedConnection);
-    }
     // Remembered for the record trigger log only; the event goes on unchanged.
     if (type == QEvent::ShortcutOverride) {
         const auto* key = static_cast<QKeyEvent*>(event);
@@ -666,8 +1038,7 @@ bool QmlPlayerBridge::eventFilter(QObject* watched, QEvent* event) {
             const QKeySequence hold(shortcuts().value("hold").toString(), QKeySequence::PortableText);
             const int pressed = key->key() | int(key->modifiers() & ~Qt::KeypadModifier);
             // Typing into a text field never compares.
-            const QObject* focus = QGuiApplication::focusObject();
-            const bool typing = focus && (focus->inherits("QQuickTextInput") || focus->inherits("QQuickTextEdit"));
+            const bool typing = textFocus();
             // The walkthrough owns keyboard input, including custom hold-to-compare bindings.
             const bool onboarding = watched->property("onboardingActive").toBool();
             if (!hold.isEmpty() && hold[0].toCombined() == pressed && !typing && !onboarding && impl_->prefBool("holdCompare", true)) {
@@ -688,7 +1059,7 @@ bool QmlPlayerBridge::eventFilter(QObject* watched, QEvent* event) {
 void QmlPlayerBridge::rememberPosition(bool flush) {
     const auto& s = impl_->snapshot;
     const QString file = QString::fromStdWString(impl_->sourceLabel);
-    if (s.running && !s.image && !s.capture && s.duration > 0 && !file.isEmpty() && QFileInfo(file).isFile()) {
+    if (impl_->liveKind.isEmpty() && s.running && !s.image && !s.capture && s.duration > 0 && !file.isEmpty()) {
         auto positions = impl_->prefs.value("positions").toMap();
         const double at = s.position;
         if (at >= 0.5 && at < s.duration - 0.5) positions[file] = QVariantMap{{"at", at}, {"t", QDateTime::currentSecsSinceEpoch()}};
@@ -709,6 +1080,11 @@ QString QmlPlayerBridge::screenshotDirectory() const {
     if (!chosen.isEmpty()) return chosen;
     const QString pictures = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
     return QDir(pictures.isEmpty() ? QDir::homePath() : pictures).filePath(QStringLiteral("Veyra"));
+}
+QString QmlPlayerBridge::hdrScreenshotMode() const {
+    const QString mode = impl_->prefString("hdrScreenshotMode");
+    if (mode == QLatin1String("both") || mode == QLatin1String("hdr")) return mode;
+    return QStringLiteral("sdr");
 }
 QString QmlPlayerBridge::lastScreenshot() const { return impl_->lastScreenshot; }
 QString QmlPlayerBridge::dataDirectory() const { return QString::fromStdWString(impl_->dataDir.wstring()); }
@@ -941,9 +1317,9 @@ QString QmlPlayerBridge::fileThumbnailId(const QString& path, double seconds) co
 
 QString QmlPlayerBridge::capturePreviewUrl() const {
     const auto& s = impl_->snapshot;
-    if (!s.running || s.posterRgba.empty() || !s.posterWidth || !s.posterHeight) return {};
+    if (!s.running || !s.posterRgba || s.posterRgba->empty() || !s.posterWidth || !s.posterHeight) return {};
     if (impl_->posterSession != s.sessionId || impl_->posterUrl.isEmpty()) {
-        const QImage image(s.posterRgba.data(), int(s.posterWidth), int(s.posterHeight), int(s.posterWidth * 4),
+        const QImage image(s.posterRgba->data(), int(s.posterWidth), int(s.posterHeight), int(s.posterWidth * 4),
                            QImage::Format_RGBA8888);
         QByteArray png;
         QBuffer buffer(&png);
@@ -957,6 +1333,7 @@ QString QmlPlayerBridge::capturePreviewUrl() const {
 }
 QString QmlPlayerBridge::captureSignalLevel() const {
     const auto& s = impl_->snapshot;
+    if (s.captureDriverWaitMs) return QStringLiteral("warn");
     if (!s.running || !s.capture) return QStringLiteral("idle");
     if (s.captureRecovering) return QStringLiteral("warn");
     if (s.captureSampledBlack) return QStringLiteral("warn");
@@ -964,6 +1341,7 @@ QString QmlPlayerBridge::captureSignalLevel() const {
 }
 QString QmlPlayerBridge::captureSignalText() const {
     const auto& s = impl_->snapshot;
+    if (s.captureDriverWaitMs) return tr("等待采集卡驱动");
     if (captureSignalLevel() == QLatin1String("idle")) return tr("未连接");
     if (s.captureRecovering) return tr("正在恢复");
     if (s.captureFps > 0.5 && s.captureSampledBlack) return tr("收到黑帧 · 检查输入制式");
@@ -1006,6 +1384,7 @@ bool QmlPlayerBridge::exportPreset(int index, const QString& path) {
 QString QmlPlayerBridge::liveOpeningText() const {
     if (!impl_->pendingLiveText.isEmpty()) return impl_->pendingLiveText;
     const auto& s = impl_->snapshot;
+    if (!s.running && s.captureDriverWaitMs) return statusText();
     if (s.running || s.failed || s.transport != engine::TransportState::Opening) return {};
     const QString status = veyra::ui::i18n::text(s.status);
     if (s.remotePlay)

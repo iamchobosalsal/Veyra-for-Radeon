@@ -15,12 +15,26 @@ float decode(float v) {
     if(transfer==2)return v<0.081?v/4.5:pow((v+0.099)/1.099,1.0/0.45);
     return v<=0.04045?v/12.92:pow((v+0.055)/1.055,2.4);
 }
+groupshared float4 sYuy2[16][9];
+
 [numthreads(16,16,1)]
-void main(uint3 p : SV_DispatchThreadID) {
+void main(uint3 p : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint lane : SV_GroupIndex) {
+    const uint pairWidth = width / 2u;
+    if (lane < 144u) {
+        const uint ly = lane / 9u;
+        const uint lx = lane - ly * 9u;
+        const uint sy = min(gid.y * 16u + ly, height - 1u);
+        const uint sx = min(gid.x * 8u + lx, pairWidth - 1u);
+        sYuy2[ly][lx] = packedYuy2[uint2(sx, sy)];
+    }
+    GroupMemoryBarrierWithGroupSync();
     if(p.x>=width||p.y>=height)return;
-    const float4 pair=packedYuy2[uint2(p.x/2,p.y)];
+    const uint pairX = gtid.x >> 1u;
+    const float4 pair=sYuy2[gtid.y][pairX];
     float y=(p.x&1)?pair.z:pair.x;
-    float2 uv=pair.yw-128.0/255.0;
+    float2 cbcr=pair.yw;
+    if(p.x&1)cbcr=0.5*(cbcr+sYuy2[gtid.y][pairX+1u].yw);
+    float2 uv=cbcr-128.0/255.0;
     if(limited>0.5){y=(y-16.0/255.0)*(255.0/219.0);uv*=255.0/224.0;}
     // Preserve head/footroom until the final RGB gamut clamp. Clipping Y
     // before the matrix changes saturated pixels with below-black luma.

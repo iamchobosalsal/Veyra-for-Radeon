@@ -37,6 +37,7 @@ int thunkReplacementFunction(int value) { ++thunkHookCalls; return thunkOriginal
 #include "veyra/source/DolbyVision.h"
 #include "veyra/source/DolbyVisionRpu.h"
 #include "veyra/source/AudioInputRecovery.h"
+#include "veyra/engine/PreviewGpuCompletion.h"
 #include "veyra/engine/Subtitles.h"
 #include "veyra/engine/PresentationSettings.h"
 #include "veyra/engine/PresentationGeometry.h"
@@ -64,10 +65,26 @@ int main(){
         check(gfx::vrrLevel(state)==1,"non-VRR display remains unsupported");
         state.possible=true;
         check(gfx::vrrLevel(state)==3,"driver VRR possibility remains sufficient without generic caps");
+        state.possible=false;
+        state.inVrrMode=true;
+        check(gfx::vrrLevel(state)==3&&gfx::vrrPresentationAvailable(state),
+            "Monitor VRR mode without active flips keeps the unconfirmed status");
         state.enabled=true;
         check(gfx::vrrLevel(state)==4,"only real activity flags report VRR active");
         state={};
         check(gfx::vrrLevel(state)==0,"unanswered VRR query remains unknown");
+        // AMD ADL FreeSync: caps 0xf = supported/GPU/display/current mode, state 7 = all use cases.
+        check(gfx::vrrLevel(gfx::amdFreeSyncState(0,0xf,0,7))==3,"AMD FreeSync on in the current mode can request VRR");
+        check(gfx::vrrLevel(gfx::amdFreeSyncState(0,0xf,0,0))==2,"AMD FreeSync off in Adrenalin does not request VRR");
+        check(gfx::vrrLevel(gfx::amdFreeSyncState(0,0x7,0,7))==2,"AMD FreeSync display in an unsupported mode does not request VRR");
+        check(gfx::vrrLevel(gfx::amdFreeSyncState(-1,0,-1,0))==1,"AMD display without FreeSync is unsupported");
+        check(gfx::amdFreeSyncState(-1,0,-1,0).status==0,"AMD display without FreeSync is an answer, not a retried failure");
+        check(!gfx::amdFreeSyncState(0,0xf,0,7).enabled&&!gfx::amdFreeSyncState(0,0xf,0,7).inVrrMode,"AMD FreeSync never fabricates active VRR flags");
+        check(std::abs(gfx::amdFreeSyncState(0,0xf,0,7,59940000,119880000).minimumHz-59.94)<.000001,
+              "AMD FreeSync keeps the lower bound in Hz");
+        check(gfx::amdFreeSyncState(0,0xf,0,0,59940000,119880000).minimumHz==0&&
+              gfx::amdFreeSyncState(0,0xf,0,7,119880000,59940000).minimumHz==0,
+              "VRR off or inverted driver data never reports an active floor");
     }
     {
         engine::PreviewView v;v.displayAspect=16.0/9;
@@ -94,11 +111,45 @@ int main(){
         check(engine::presentationVsync(s)==(sync==engine::DisplaySync::Vsync)&&engine::presentationTearing(s)==(sync==engine::DisplaySync::Tearing),"Automatic neither waits for VSync nor tears (Present(0,0) replaces unshown frames), independently of low queue/fullscreen; only explicit Vsync waits and only explicit Tearing tears");
     }
     {
+        using namespace std::chrono_literals;
+        using Result = engine::PreviewGpuCompletionResult;
+        using TimePoint = std::chrono::steady_clock::time_point;
+        auto verifyWait = [&](TimePoint readyAt, TimePoint removedAt, TimePoint cancelAt) {
+            TimePoint current{};
+            const auto deadline = current + 100ms;
+            const auto result = engine::waitForPreviewGpuCompletion(deadline,
+                [&]{return current;}, [&]{return current >= cancelAt;},
+                [&]{return current < removedAt;}, [&]{return current >= readyAt;},
+                [&](TimePoint until){current = until;});
+            return std::pair{result, current};
+        };
+        const auto never = TimePoint::max();
+        const auto ready = verifyWait(TimePoint{} + 50ms, never, never);
+        check(ready.first == Result::Ready && ready.second < TimePoint{} + 100ms,
+              "overdue capture resumes when its submitted GPU fence completes");
+        const auto expired = verifyWait(never, never, never);
+        check(expired.first == Result::TimedOut && expired.second == TimePoint{} + 100ms,
+              "pending capture GPU fence cannot extend the fixed recovery window");
+        const auto removed = verifyWait(TimePoint{} + 50ms, TimePoint{} + 25ms, never);
+        check(removed.first == Result::DeviceLost && removed.second < TimePoint{} + 50ms,
+              "removed GPU device ends capture completion recovery");
+        const auto stopped = verifyWait(TimePoint{} + 25ms, never, TimePoint{} + 25ms);
+        check(stopped.first == Result::Cancelled && stopped.second < TimePoint{} + 100ms,
+              "stop cancels capture completion recovery even when the fence is ready");
+    }
+    {
         source::AudioInputRecovery retry;retry.reset(1000);
         check(!retry.due(0,3999)&&retry.due(0,4000),"missing initial PCM retries after bounded startup grace");
         check(!retry.due(0,4500)&&retry.due(0,5000),"audio retry has bounded backoff instead of every video frame");
         check(!retry.due(1,5100)&&!retry.due(2,8100),"silent PCM packet progress prevents reconnect");
         check(!retry.due(2,11099)&&retry.due(2,11100),"audio-only PCM stall is detected while video may continue");
+        check(retry.due(2,12100)&&retry.due(2,14100),"subsequent stalled attempts back off");
+        check(retry.exhausted()&&!retry.due(2,20000)&&!retry.due(2,60000),"repeated failed audio recovery stops interrupting video instead of looping every 5 seconds");
+        check(!retry.due(3,61000)&&!retry.exhausted(),"later PCM progress re-arms recovery");
+        retry.disable();
+        check(retry.disabled()&&!retry.due(3,90000),"disabled audio recovery never fires after video-only fallback");
+        retry.reset(91000);
+        check(!retry.disabled()&&!retry.exhausted()&&retry.due(0,94000),"reset re-arms audio recovery for a new session");
     }
     {
         engine::EnhancementSettings s;s.nr=s.sr=true;s.multiplier=2;
@@ -559,7 +610,9 @@ int main(){
     auto attempted=audioOnly;attempted.model.style=1;
     check(attempted.sameVideoConfiguration(s),"bypassed NR model changes retain video configuration");
     auto activeNr=s;activeNr.nr=true;auto activeEdit=activeNr;activeEdit.model.style=1;
-    check(!activeEdit.sameVideoConfiguration(activeNr),"active NR model changes still invalidate video configuration");
+    check(activeEdit.sameVideoConfiguration(activeNr)&&!activeEdit.sameActiveVideoParameters(activeNr),"active NR style edits update live without rebuilding the graph");
+    auto activeBinary=activeNr;activeBinary.model.performance=!activeNr.model.performance;
+    check(!activeBinary.sameVideoConfiguration(activeNr),"active NR model binary changes still invalidate video configuration");
     auto latest=attempted;latest.audioOffsetMs=100;latest.rejectVideoRequest(attempted,s);
     check(latest.revision==s.revision&&latest.model==s.model&&latest.audioOffsetMs==100,"video failure preserves a newer independent audio request");
     latest=attempted;latest.rejectVideoRequest(attempted,s);
@@ -802,6 +855,10 @@ int main(){
     cadence.reset();for(int i=0;i<120;++i)cadence.observe(i*20.0,.01,true);check(cadence.measuredRate()==50,"moving 50fps cadence");
     cadence.reset();for(int i=0;i<120;++i)cadence.observe(i*1000.0/60,.01,true);check(cadence.measuredRate()==60,"moving 60fps cadence");check(cadence.confirmedRate(engine::ContentRate::Fps60)==60&&cadence.confirmedRate(engine::ContentRate::Fps30)==0&&cadence.conflicts(engine::ContentRate::Fps30),"manual identification target is not a resampling fiction");
     check(diagnostics::redact("failure C:\\Users\\private-user\\media file.mp4\nserial=DEVICE123\nuser=private-user").find("private-user")==std::string::npos,"redact Windows paths, usernames and serials");
+    {
+        const auto r=diagnostics::redact("GET /v1?key=SECRET1&q=1 failed\nAuthorization: Bearer SECRET2\nbearer SECRET3\nCookie: sid=SECRET4");
+        check(r.find("SECRET")==std::string::npos&&r.find("q=1")!=std::string::npos,"redact query keys, bearer tokens and auth/cookie headers");
+    }
     engine::CfrTimeline high(1000,1,.000001,0);bool highOk=true;for(unsigned i=0;i<1000;++i)highOk &= high.accepts(i,i/1000.0);check(highOk&&!high.accepts(1000,1.001),"1000fps preserves exact timestamps and rejects dropped frame");
     engine::CfrTimeline cfr(60,1,.001,0);bool quantized=true;
     for(unsigned i=0;i<6000;++i)quantized &= cfr.accepts(i,std::round(i*1000.0/60)/1000);
@@ -991,6 +1048,25 @@ int main(){
             frc.multiplier=2;engine::EnhancementSettings failed=frc;
             check(engine::disableFailedBackend(failed,engine::FailedBackend::Fg)&&failed.multiplier==1&&failed.frameGenerationBackend==F::AmdFrc,
                 "a failing AMD FRC turns frame generation off and keeps the choice");
+            engine::FrameGenerationAvailability rife=crossVendor;rife.rife=true;
+            check(rife.supports(F::Rife)&&!crossVendor.supports(F::Rife),"RIFE availability is its own flag (runtime\\rife present)");
+            check(engine::restoredFrameGenerationBackend(F::Rife,rife)==F::Rife&&engine::restoredFrameGenerationBackend(F::Dlss,rife)==F::Fsr,
+                "a usable manual RIFE choice is retained and RIFE is never chosen automatically");
+            check(engine::restoredFrameGenerationBackend(F::Rife,crossVendor)==F::Fsr,"RIFE without its runtime moves to FSR 3.1");
+            check(!engine::twoXFrameGeneration(F::Rife)&&!engine::fsrFrameGeneration(F::Rife)&&engine::crossVendorFrameGeneration(F::Rife),
+                "RIFE is not 2X-only, not FSR, and not NVIDIA-only");
+            check(!engine::motionUsesFlow(engine::MotionSource::OpticalFlow,F::Rife)&&!engine::motionUsesFlow(engine::MotionSource::Automatic,F::Rife),
+                "RIFE estimates its own motion (no optical-flow session)");
+            check(engine::displayFgMultiplierSelectable(F::Rife,2)&&engine::displayFgMultiplierSelectable(F::Rife,3)&&!engine::displayFgMultiplierSelectable(F::Rife,4),
+                "RIFE offers 2X and 3X");
+            check(engine::exportFrameGenerationSupported(F::Rife,false),"RIFE writes graph textures, so export can use it");
+            check(engine::frameGenerationBackendName(F::Rife)=="RIFE","RIFE name");
+            engine::EnhancementSettings rifeSettings;rifeSettings.frameGenerationBackend=F::Rife;rifeSettings.multiplier=3;
+            check(rifeSettings.validate().empty(),"RIFE 3X settings are valid");
+            rifeSettings.multiplier=4;check(!rifeSettings.validate().empty(),"RIFE above 3X is invalid");
+            rifeSettings.multiplier=3;engine::EnhancementSettings rifeFailed=rifeSettings;
+            check(engine::disableFailedBackend(rifeFailed,engine::FailedBackend::Fg)&&rifeFailed.multiplier==1&&rifeFailed.frameGenerationBackend==F::Rife,
+                "a failing RIFE turns frame generation off and keeps the choice");
         }
         {
             engine::EnhancementSettings ml4;ml4.frameGenerationBackend=F::Fsr4;ml4.multiplier=2;ml4.nr=true;

@@ -34,6 +34,7 @@ enum class EffectType : uint8_t {
     Beauty,             // face restore + skin smoothing: same size, repeatable, before RTX Video HDR
     NrStabilizer,       // one output hold pass after the NR stack
     Exclusion,          // raw-source restoration, including generated frames
+    VideoDenoise,       // spatial, same-size, no temporal reference frames
     Count
 };
 constexpr uint32_t effectTypeCount = uint32_t(EffectType::Count);
@@ -49,6 +50,7 @@ constexpr std::string_view effectTypeName(EffectType type) {
     case EffectType::Beauty: return "beauty";
     case EffectType::NrStabilizer: return "nr-stabilizer";
     case EffectType::Exclusion: return "exclusion";
+    case EffectType::VideoDenoise: return "video-denoise";
     case EffectType::Count: break;
     }
     return "unknown";
@@ -66,6 +68,8 @@ struct ChainNrParams {
     // pre-tier behaviour, so an existing chain keeps doing exactly what it did.
     NrAntiFlicker antiFlicker = NrAntiFlicker::Flow;
     pipeline::NrSizePolicy sizePolicy = pipeline::NrSizePolicy::Realtime;
+    bool residualStack = false;
+    float stackStrength = 1, stackLimit = 0, stackDetail = 0;
     bool operator==(const ChainNrParams&) const = default;
 };
 
@@ -78,12 +82,13 @@ struct ChainNode {
     float viewX = 0, viewY = 0;
     // Per-type payload; only the fields that belong to `type` are meaningful.
     ChainNrParams nr{};
-    ProtectionSettings protection{};
+    ProtectionSettings protection{}; // also holds the manual regions on a frame-generation node
     float holdStrength = 0.8f, holdTolerance = 0.02f;
     ColorSettings color{};
     VideoHdrSettings videoHdr{};
     AntiAliasSettings aa{};
     BeautySettings beauty{};
+    VideoDenoiseSettings videoDenoise{};
     bool operator==(const ChainNode&) const = default;
 };
 
@@ -98,10 +103,6 @@ struct EffectChain {
     // Frame-generation detail: the node says whether it runs, this says how many
     // frames it produces. Only meaningful when a frame-generation node is on.
     uint32_t fgMultiplier = 2;
-    // 自动选择倍率开关（2026-10-24）：开启时 fgMultiplier 只是占位/上次手动值，
-    // 真正的档位在运行期由 displayFgAutoMultiplier() 按源帧率和输出上限算出；
-    // 关闭时完全按 fgMultiplier 跑（作者原版逻辑）。
-    bool fgAutoMultiplier = false;
     // Non-stage settings that still belong to a job description (they were in
     // EnhancementSettings before and stay there; copied here for completeness).
     bool fgStrictAdmission = false;
@@ -167,6 +168,8 @@ struct NodeGraphLayout {
 // Legacy node chains are ordered arrays, so removing a stage unambiguously
 // bypasses it. List chains and all remaining payload/layout fields are retained.
 uint32_t removeLegacyNodeProtection(EffectChain&, int* selectedNr = nullptr, int* selectedColour = nullptr);
+bool moveLegacyExclusionToFrameGeneration(EffectChain&, NodeGraphLayout* = nullptr,
+                                          int* selectedNr = nullptr, int* selectedColour = nullptr);
 
 // In-process topology envelope. Parameters remain in EnhancementSettings;
 // editor coordinates and persistent/export-worker layouts are unchanged.
@@ -192,6 +195,10 @@ struct ChainExecutionRequest {
     pipeline::SrOutput srOutput = pipeline::SrOutput::Target;
     bool dualSrEnabled = false;
     pipeline::SrTarget dualSrTarget = pipeline::SrTarget::Uhd4K;
+    // Smart SR: SR has its step at the same size too, and the list order runs
+    // anti-aliasing behind it (SR reads the source's own scaled picture).
+    bool smartSr = false;
+    pipeline::SrSizing srSizing = pipeline::SrSizing::ScaleToTarget;
 };
 struct ChainExecutionStep {
     EffectType type = EffectType::NrEnhance;
@@ -199,6 +206,7 @@ struct ChainExecutionStep {
     uint32_t parameterIndex = 0; // ordinal among ALL nodes of this type
     uint32_t resourceIndex = 0;  // ordinal among executing nodes of this type
     pipeline::Extent input{}, processing{}, output{};
+    uint32_t nrStackBase = 0; // First real NR in this segment. Self means bypass.
     bool operator==(const ChainExecutionStep&) const = default;
 };
 struct ChainExecutionPlan {
@@ -210,7 +218,8 @@ struct ChainExecutionPlan {
 };
 // Node mode preserves inter-effect order; list mode uses the existing fixed
 // default/NR-first schedules. Each NR size is relative to its actual input,
-// not a global nrBeforeSr flag. Disabled nodes and identity SR need no step.
+// not a global nrBeforeSr flag. Disabled nodes and identity SR need no step
+// (smart SR keeps its identity step: it bounds what runs ahead of SR).
 // Failure is atomic. Hardware admission and port connectivity are not inferred
 // here: callers must establish those before allocating/executing this plan.
 ChainValidation compileChainExecutionPlan(const EffectChain&, const ChainExecutionRequest&, ChainExecutionPlan&);
@@ -221,22 +230,33 @@ struct ChainGlobalSettings {
     pipeline::SrTarget srTarget = pipeline::SrTarget::Uhd4K;
     uint32_t videoSrQuality = kDefaultVideoSrQuality;
     uint32_t dlssSrModel = 0;   // EnhancementSettings::dlssSrModel
+    FsrSrVersion fsrSrVersion = FsrSrVersion::Auto; // EnhancementSettings::fsrSrVersion
+    uint32_t fsrSrSharpness = 0; // EnhancementSettings::fsrSrSharpness
+    uint32_t vsrStrength = 100;  // EnhancementSettings::vsrStrength
+    uint32_t nisSharpness = 25;  // EnhancementSettings::nisSharpness
     pipeline::SrPrescale srPrescale = pipeline::SrPrescale::Off;   // EnhancementSettings::srPrescale
     pipeline::SrOutput srOutput = pipeline::SrOutput::Target;      // EnhancementSettings::srOutput
+    bool smartSr = false;                                           // EnhancementSettings::smartSr
     bool dualSrEnabled = false;
     pipeline::SrTarget dualSrTarget = pipeline::SrTarget::Uhd4K;
     uint32_t dualSrQuality = kDefaultVideoSrQuality;
     FrameGenerationBackend fgBackend = FrameGenerationBackend::Dlss;
     uint32_t vfgQuality=1;
+    uint32_t vfgFlowResolution=kDefaultVfgFlowResolution;
+    uint32_t vfgHighFlowResolution=kDefaultVfgFlowResolution;
+    uint32_t amdVfgFlowResolution=kDefaultVfgFlowResolution;
+    bool vfgPerfOptimized=true;
     FlowQuality flow = FlowQuality::Balanced;
     OpticalFlowBackend opticalFlowBackend = OpticalFlowBackend::Nvidia;
     bool amdFlowHalfResolution = false;
+    uint32_t nvidiaFlowGrid = kDefaultNvidiaFlowGrid;
     pipeline::NrSizePolicy nrPolicy = pipeline::NrSizePolicy::Realtime;
     HdrOutputMode hdrOutputMode=HdrOutputMode::Hdr10;
     MotionSource fgMotion=MotionSource::Automatic,srMotion=MotionSource::OpticalFlow,nrMotion=MotionSource::OpticalFlow;
     // Custom: static HDR output tuning, carried so a session can persist it.
     HdrCurveSettings hdrCurve;
     HdrMetadataSettings hdrMetadata;
+    NrModelLabSettings nrModelLab;
     static ChainGlobalSettings capture(const EnhancementSettings&);
     void apply(EnhancementSettings&) const;
     bool operator==(const ChainGlobalSettings&) const = default;
@@ -266,6 +286,7 @@ struct ChainSession {
     std::array<ChainConfiguration, 2> configurations{};
     std::array<bool, 2> initialized{true, false};
     ChainMode active = ChainMode::List;
+    bool originalHalfRate = false;
     static ChainSession initial(const EnhancementSettings&);
     // Work on a copy until the caller has accepted the engine transaction.
     bool select(ChainMode);
@@ -283,7 +304,9 @@ void fromChain(const EffectChain& chain, EnhancementSettings& settings);
 // changes the shape of the graph (features, sizes, order, master switches)
 // rather than a live uniform. This is the single rule the controller and the
 // export job use; it replaces the hand-written field list.
-bool requiresGraphRebuild(const EnhancementSettings& previous, const EnhancementSettings& next);
+// sameFixedNrPlan is only for callers that have compared both complete, fixed allocation plans.
+bool requiresGraphRebuild(const EnhancementSettings& previous, const EnhancementSettings& next,
+                          bool sameFixedNrPlan = false);
 
 // Effect metadata the UI generates its controls from. Adding an effect means
 // registering it here; no UI code changes.

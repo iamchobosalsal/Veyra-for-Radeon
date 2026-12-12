@@ -35,7 +35,15 @@ struct Shared {
     // 13: independent second SR parameters. 14: srOutput (the supersample
     // shrink) is honoured again; a version 13 worker would silently ignore it.
     // 15: final exclusion mask and independent output-control node payloads.
-    static constexpr DWORD kVersion=15;
+    // 16: the spatial video-denoise stage and strength controls.
+    // 17: the smart SR switch (live preview only) changes the settings layout.
+    // 18: NR residual stack layers + fgBorderGuard change the settings/chain layout.
+    // 19: NR editing settings including the requested NVIDIA optical-flow grid.
+    // 20: 2.2.3 integration: the 18 and 19 layouts together.
+    // 21: fgAntiFlicker post-FG detail anti-flicker toggle.
+    // 22: FSR SR provider version selection (fsrSrVersion) and Intel Arc FSR4 SR (kVideoSrFsr4 = 28).
+    // 23: Unified VFG "性能优化版" toggle (vfgPerfOptimized) in EnhancementSettings / ChainGlobalSettings.
+    static constexpr DWORD kVersion=23;
     DWORD signature=magic,version=kVersion,bytes=sizeof(Shared);
     EnhancementSettings settings;
     EffectChain chain;
@@ -172,7 +180,7 @@ bool ExportJobManager::start(const std::wstring& input,const std::wstring& outpu
     p_->snapshot.state=ExportState::Preparing;p_->snapshot.output=output;p_->snapshot.jobId=(GetTickCount64()<<16)^pi.dwProcessId;p_->snapshot.frozenRevision=settings.revision;p_->snapshot.frozen=s.settings;p_->startTick=GetTickCount64();p_->pausedAt=p_->pausedTotal=0;
     p_->snapshot.workerPid=pi.dwProcessId;
     p_->snapshot.workerLog=std::filesystem::absolute(runtime::logsDirectory()/std::format("export-worker-{}.log",pi.dwProcessId)).wstring();
-    log::info("export-worker",std::format("started jobId={} pid={} frozenRevision={} nrRuntime={} nrPolicy={} backend={} independentPlayback=true log={}",p_->snapshot.jobId,pi.dwProcessId,settings.revision,nrRuntimeName(s.settings.nrRuntime),int(s.settings.nrPolicy),frameGenerationBackendName(s.settings.frameGenerationBackend),std::filesystem::path(p_->snapshot.workerLog).string()));return true;
+    log::info("export-worker",std::format("started jobId={} pid={} frozenRevision={} nrRuntime={} nrPolicy={} backend={} independentPlayback=true log={}",p_->snapshot.jobId,pi.dwProcessId,settings.revision,nrRuntimeName(s.settings.nrRuntime),int(s.settings.nrPolicy),frameGenerationBackendName(s.settings.frameGenerationBackend),utf8(p_->snapshot.workerLog)));return true;
 }
 bool ExportJobManager::enqueue(const std::wstring& input,const std::wstring& output,EnhancementSettings settings,bool hevc,unsigned maxFrames,int audioStreamIndex,double trimStartSeconds,double trimEndSeconds,sink::ExportRateControl rateControl){
     if(poll().active()||!p_->queue.empty()){p_->queue.push_back({input,output,settings,hevc,maxFrames,audioStreamIndex,trimStartSeconds,trimEndSeconds,rateControl});return true;}
@@ -246,7 +254,7 @@ ExportJobSnapshot ExportJobManager::poll(){
         // their paths so starting the next export cannot delete them.
         p_->parts.clear();
         const auto& final=p_->snapshot;
-        log::info("export-worker",std::format("finished jobId={} pid={} exit={} state={} source={} generated={} holds={} encoded={} log={}",final.jobId,final.workerPid,code,int(final.state),final.sourceFrames,final.generated,final.holds,final.encoded,std::filesystem::path(final.workerLog).string()));
+        log::info("export-worker",std::format("finished jobId={} pid={} exit={} state={} source={} generated={} holds={} encoded={} log={}",final.jobId,final.workerPid,code,int(final.state),final.sourceFrames,final.generated,final.holds,final.encoded,utf8(final.workerLog)));
         log::info("export-worker",utf8(final.message));
         if(final.state==ExportState::Failed)p_->snapshot.message+=L"\n日志："+final.workerLog;
         p_->clear();

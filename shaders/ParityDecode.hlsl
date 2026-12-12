@@ -8,7 +8,7 @@
 cbuffer ParityParams : register(b0)
 {
     float4 paritySettings; // x=paperWhiteScale y=transferStrength z=colorStrength w=unused
-    uint4 parityDimensions; // x=width y=height
+    uint4 parityDimensions; // x=width y=height w=bypass HDR highlight protection
 };
 
 Texture2D<float4> originalTex : register(t0);
@@ -119,7 +119,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 proxy = SrgbDecode(proxyTex[dispatchThreadId.xy].rgb);
     const float3 neural = SrgbDecode(neuralTex[dispatchThreadId.xy].rgb);
     if(paritySettings.w>0.5){
-        finalTex[dispatchThreadId.xy]=float4(HdrRestore(originalSample.rgb,proxy,neural),originalSample.a);return;
+        finalTex[dispatchThreadId.xy]=float4(HdrRestore(originalSample.rgb,proxy,neural,parityDimensions.w==0),originalSample.a);return;
     }
 
     const float originalY = Luminance(original);
@@ -135,7 +135,14 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         ratio = neuralY > 0.0 ? newY / neuralY : 0.0;
     }
 
-    const float3 scaled = HueOkLab(neural * ratio, neural);
+    // Since neural >= 0 (from UNORM sRGB) and ratio >= 0, OkLab scaling is homogeneous:
+    // ToOkLab(neural * ratio) == cbrt(ratio) * ToOkLab(neural), so HueOkLab preserves
+    // neural * ratio exactly and kBt709ToAp1 has all non-negative entries (ClampAp1 is identity).
+    const float3 scaled = neural * ratio;
+    if (paritySettings.y >= 1.0 && paritySettings.z >= 1.0) {
+        finalTex[dispatchThreadId.xy] = float4(scaled * paritySettings.x, originalSample.a);
+        return;
+    }
     const float3 upgraded = lerp(original, scaled, paritySettings.y);
 
     const float upgradedY = Luminance(upgraded);

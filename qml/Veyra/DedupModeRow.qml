@@ -7,16 +7,25 @@ VRow {
     property string namePrefix: "list"
     property bool showHelp: true
     property int lastMode: 1
-    readonly property int currentMode: backend && backend.contentRate!==undefined
-        ? (Number(backend.contentRate)===5?5:Number(backend.contentRate)>0?1:0) : 0
     readonly property var modes: [
-        {id:"5",label:"60→30"},
-        {id:"1",label:qsTr("自动去除")}
+        {id:"6",label:qsTr("固定 60→30（主机 30 帧推荐）")},
+        {id:"5",label:qsTr("60→30（智能兼容）")},
+        {id:"1",label:qsTr("自动识别帧率")}
     ]
+    readonly property int currentMode: {
+        const saved = Number(backend?.contentRate || 0)
+        if (modes.some(option => Number(option.id) === saved)) return saved
+        return saved >= 2 && saved <= 4 ? 1 : 0
+    }
     onCurrentModeChanged: if(currentMode!==0)lastMode=currentMode
     Component.onCompleted: if(currentMode!==0)lastMode=currentMode
-    label: qsTr("去除重复帧")
-    hint: showHelp?qsTr("60→30：每两帧保留一帧，游戏不足30帧时跳过重复画面。自动去除：检测并跳过重复画面。"):""
+    label: qsTr("识别 30 帧主机游戏（去除重复帧）")
+    hint: {
+        if (!showHelp) return ""
+        if (currentMode === 1 && backend?.captureHalfRateSuggested)
+            return qsTr("检测到主机在用 60 帧信号传输 30 帧游戏。推荐切到「固定 60→30」，补帧节奏最稳。")
+        return qsTr("采集卡常以 60 帧传 30 帧主机游戏，先去重再补帧才不鬼影且省一半算力：锁定 30 帧游戏选「固定 60→30」；菜单 60 帧/游玩 30 帧选「智能兼容」；原生 60 帧游戏请关闭。")
+    }
     hintBelow: true
     RowLayout {
         spacing: 8
@@ -27,14 +36,14 @@ VRow {
         }
         VSelect {
             objectName: row.namePrefix+"-content-rate"
-            implicitWidth: 136
+            implicitWidth: Math.min(220, Math.max(100, row.width - 48))
             title: qsTr("去除重复帧")
             enabled: row.currentMode!==0
             options: row.modes
-            value: (row.modes.find(option=>Number(option.id)===(row.currentMode||row.lastMode))||row.modes[1]).label
+            value: (row.modes.find(option=>Number(option.id)===(row.currentMode||row.lastMode))||row.modes[2]).label
             onPicked: id=>{
                 const mode=Number(id)
-                if(mode===1||mode===5)row.backend.contentRate=mode
+                if(row.modes.some(option => option.id === id))row.backend.contentRate=mode
             }
         }
     }

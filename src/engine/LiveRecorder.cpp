@@ -1,5 +1,6 @@
 #include "veyra/engine/LiveRecorder.h"
 #include "veyra/engine/MicrophoneCapture.h"
+#include "veyra/engine/RecordingGrid.h"
 #include "veyra/engine/ReplayBuffer.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/sink/MfLiveEncoder.h"
@@ -54,6 +55,7 @@ constexpr size_t kAudioQueueFrames=size_t(kAudioRate)*4;
 constexpr uint32_t kGpuWaitMs=3000;
 constexpr int64_t kReplayRetryUs=5000000;            // a failed replay encoder is retried after 5 s
 constexpr int64_t kReplaySaveWaitMs=600;             // a save waits this long for the tracks to reach the request
+constexpr int64_t kCfrMaxCatchupSeconds=3;          // cap catch-up after an encoder or system stall
 
 std::string utf8(const std::wstring& text){
     if(text.empty())return {};
@@ -381,7 +383,9 @@ bool writeReplayFile(const std::wstring& path,const ReplayBuffer::Clip& clip,std
     if(avformat_alloc_output_context2(&mux,nullptr,"mp4",nullptr)<0||!mux)return fail(L"无法创建回放文件封装器");
     AVStream* video=avformat_new_stream(mux,nullptr);
     if(!video)return fail(L"无法创建回放视频流");
-    video->time_base=AVRational{1,1000000};
+    const RecordingGrid grid(clip.video.fps);
+    const AVRational videoBase{1,clip.video.cfr?int(clip.video.fps):1000000};
+    video->time_base=videoBase;
     video->avg_frame_rate=AVRational{int(std::max(1u,clip.video.fps)),1};
     if(!setVideoParameters(video->codecpar,clip.video.width,clip.video.height,clip.video.hdrMode,clip.video.hevc,clip.video.extradata))
         return fail(L"无法写入回放文件头");
@@ -423,7 +427,8 @@ bool writeReplayFile(const std::wstring& path,const ReplayBuffer::Clip& clip,std
         bool ok=true;
         if(which==0){
             const int64_t next=v+1<pictures.size()?pictures[v+1].pts:clip.endUs;
-            ok=write(video,pictures[v],pictures[v].pts-clip.startUs,next-pictures[v].pts,AVRational{1,1000000});++v;
+            const int64_t pts=clip.video.cfr?grid.indexAt(pictures[v].pts)-grid.indexAt(clip.startUs):pictures[v].pts-clip.startUs;
+            ok=write(video,pictures[v],pts,clip.video.cfr?1:next-pictures[v].pts,videoBase);++v;
         }else{
             const size_t t=size_t(which-1);const auto& packet=clip.audioPackets[t][a[t]++];
             ok=write(audio[t],packet,packet.pts-startSamples,packet.duration,AVRational{1,kAudioRate});
@@ -432,6 +437,74 @@ bool writeReplayFile(const std::wstring& path,const ReplayBuffer::Clip& clip,std
     }
     if((rc=av_write_trailer(mux))<0)return fail(L"回放文件收尾失败："+avError(rc));
     avio_closep(&mux->pb);
+    return true;
+}
+
+// A finished recording is a fragmented MP4: its moov box is written before any
+// sample, so it carries no duration and Explorer, the Windows media property
+// handler and some editors show no length. Copy the packets unchanged into a
+// regular MP4 beside it and swap it in. On any failure the fragmented file stays
+// as it was; a copy interrupted at exit only leaves the ".indexing" temporary.
+bool indexRecording(const std::wstring& path,std::wstring& error){
+    const std::wstring temporary=path+L".indexing";
+    AVFormatContext* input=nullptr;
+    AVFormatContext* output=nullptr;
+    AVPacket* packet=nullptr;
+    auto cleanup=[&](bool keepTemporary){
+        av_packet_free(&packet);
+        if(output){if(output->pb)avio_closep(&output->pb);avformat_free_context(output);output=nullptr;}
+        avformat_close_input(&input);
+        if(!keepTemporary){std::error_code code;std::filesystem::remove(temporary,code);}
+    };
+    auto fail=[&](std::wstring reason,int rc){
+        error=rc<0?reason+L"："+avError(rc):std::move(reason);
+        cleanup(false);
+        return false;
+    };
+    int rc=avformat_open_input(&input,utf8(path).c_str(),nullptr,nullptr);
+    if(rc<0)return fail(L"无法打开录制文件",rc);
+    if((rc=avformat_find_stream_info(input,nullptr))<0)return fail(L"无法读取录制文件",rc);
+    if((rc=avformat_alloc_output_context2(&output,nullptr,"mp4",nullptr))<0||!output)return fail(L"无法创建封装器",rc);
+    for(unsigned i=0;i<input->nb_streams;++i){
+        const AVStream* from=input->streams[i];
+        AVStream* to=avformat_new_stream(output,nullptr);
+        if(!to)return fail(L"无法创建流",0);
+        if((rc=avcodec_parameters_copy(to->codecpar,from->codecpar))<0)return fail(L"无法复制流参数",rc);
+        to->codecpar->codec_tag=0;
+        to->time_base=from->time_base;
+        to->avg_frame_rate=from->avg_frame_rate;
+        to->disposition=from->disposition;
+        av_dict_copy(&to->metadata,from->metadata,0);
+    }
+    if((rc=avio_open(&output->pb,utf8(temporary).c_str(),AVIO_FLAG_WRITE))<0)return fail(L"无法创建临时文件",rc);
+    // Keep the recorder's timing: no shift of negative AAC priming, which the
+    // edit list trims as it did in the fragmented file.
+    output->avoid_negative_ts=AVFMT_AVOID_NEG_TS_DISABLED;
+    AVDictionary* options=nullptr;
+    av_dict_set(&options,"use_editlist","1",0);
+    rc=avformat_write_header(output,&options);
+    av_dict_free(&options);
+    if(rc<0)return fail(L"无法写入文件头",rc);
+    packet=av_packet_alloc();
+    if(!packet)return fail(L"内存不足",0);
+    while((rc=av_read_frame(input,packet))>=0){
+        const AVStream* from=input->streams[packet->stream_index];
+        av_packet_rescale_ts(packet,from->time_base,output->streams[packet->stream_index]->time_base);
+        packet->pos=-1;
+        rc=av_interleaved_write_frame(output,packet);
+        av_packet_unref(packet);
+        if(rc<0)return fail(L"写入失败（磁盘已满？）",rc);
+    }
+    if(rc!=AVERROR_EOF)return fail(L"读取录制文件失败",rc);
+    if((rc=av_write_trailer(output))<0)return fail(L"文件收尾失败",rc);
+    cleanup(true);
+    std::error_code code;
+    std::filesystem::rename(temporary,path,code);   // replaces the fragmented file
+    if(code){
+        error=L"无法替换录制文件："+wide(code.message());
+        std::filesystem::remove(temporary,code);
+        return false;
+    }
     return true;
 }
 
@@ -444,9 +517,10 @@ bool writeReplayFile(const std::wstring& path,const ReplayBuffer::Clip& clip,std
 struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     // Fixed at creation.
     ComPtr<ID3D12Device> device;
+    uint32_t sourceWidth=0,sourceHeight=0;
     uint32_t width=0,height=0,hdrMode=0,fps=60,bitrateMbps=20,vendor=0;
     uint32_t multipass=0;bool psychoAq=false;   // NVENC tuning (RecordingSettings)
-    bool hevc=false,nvenc=false;
+    bool hevc=false,nvenc=false,cfr=false;
     bool sound=false,microphone=false,microphoneTrack=false; // what the sound tracks take
     std::atomic<bool> audio{false};             // the file (or buffer) has sound tracks
     std::wstring path;                          // a recording's file
@@ -460,11 +534,27 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     pipeline::DescriptorStager stager;
     pipeline::StateTracker states;
     ComPtr<ID3D12Resource> y,uv;
+    OverlayStack* overlays=nullptr;
+    bool includeOverlays=false;
+    struct OverlayLayer {
+        ComPtr<ID3D12Resource> texture;
+        uint32_t width=0,height=0;
+        DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;
+        uint64_t uploadedSerial=0;
+        uint64_t pendingSerial=0;
+    };
+    OverlayLayer subLayer,hudLayer;
+    std::shared_ptr<RecordingHud> gameSubHud;
+    std::shared_ptr<const RecordingHudImage> uploadedLegacyHud,pendingLegacyHud;
+    UINT videoDescriptors=1;
     struct Slot {
+        ComPtr<ID3D12Resource> subUpload;       // reused only after this slot's fence
+        ComPtr<ID3D12Resource> hudUpload;       // reused only after this slot's fence
+        std::vector<ComPtr<ID3D12Resource>> retired;
         ComPtr<ID3D12Resource> nv12;            // NVENC input
         ComPtr<ID3D12Resource> yRead,uvRead;    // Media Foundation readback
         UINT yPitch=0,uvPitch=0;
-        std::atomic<int> state{0};              // 0 free, 1 recorded, 2 queued for the encoder
+        std::atomic<int> state{0};              // 0 free, 1 recorded, 2 encoder-owned, 3 dropped
         ComPtr<ID3D12Fence> fence;              // the presenter's fence; kept alive past the session
         uint64_t value=0;
         int64_t ptsUs=0;
@@ -473,7 +563,9 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     int pending=-1;
     std::atomic<int64_t> t0Us{0};               // recording clock of the first frame
     int64_t lastPtsUs=-1;
+    int64_t lastCfrInput=-1;
     std::atomic<uint64_t> frames{0},dropped{0};
+    std::atomic<uint64_t> cfrRepeated{0},cfrDropped{0};
 
     // Encoder thread.
     std::thread encoderThread;
@@ -495,6 +587,7 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     std::atomic<int64_t> endUs{-1};
     std::atomic<uint64_t> videoWritten{0};
     std::atomic<int64_t> writtenUs{0};
+    int64_t cfrPackets=0;                      // encoder thread only
 
     // Sound: the played sound (tap) and the microphone, each on its own lane;
     // up to two AAC tracks take them (sound / sound + microphone / microphone).
@@ -514,6 +607,11 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     OutputFile file,previousFile;
     bool originSet=false;
 
+    // Rewrite each finished part into a regular MP4 (indexRecording) off the
+    // writer thread, so a large part never backs up the live encoder.
+    std::vector<std::thread> indexers;         // writer thread adds, join() joins
+    std::atomic<unsigned> indexing{0};
+
     // Shared state.
     std::atomic<bool> closing{false},failed{false},encoderFinished{false},writerFinished{false};
     mutable std::mutex textMutex;
@@ -522,18 +620,23 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     ~Segment() override {
         if(encoderThread.joinable())encoderThread.join();
         if(writerThread.joinable())writerThread.join();
+        for(auto& indexer:indexers)if(indexer.joinable())indexer.join();
         releaseMux();
     }
 
     bool done() const {
-        if(!encoderFinished.load()||!writerFinished.load()||pending>=0)return false;
+        if(!encoderFinished.load()||!writerFinished.load()||indexing.load()||pending>=0)return false;
         // An encoder failure may leave submitted capture commands in flight.
         // Keep their textures alive without making the playback thread wait.
         for(const auto& slot:slots)
             if(slot.fence&&slot.fence->GetCompletedValue()<slot.value)return false;
         return true;
     }
-    void join(){if(encoderThread.joinable())encoderThread.join();if(writerThread.joinable())writerThread.join();}
+    void join(){
+        if(encoderThread.joinable())encoderThread.join();
+        if(writerThread.joinable())writerThread.join();
+        for(auto& indexer:indexers)if(indexer.joinable())indexer.join();
+    }
     std::wstring errorText() const {std::lock_guard lock(textMutex);return error;}
     std::wstring encoderText() const {std::lock_guard lock(textMutex);return encoderName;}
     std::wstring noteText() const {std::lock_guard lock(textMutex);return note;}
@@ -565,20 +668,30 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         if(pending<0)closeJobs();
     }
     bool matches(const PresentCapture::Frame& frame) const {
-        return frame.width==width&&frame.height==height&&frame.hdrMode==hdrMode;
+        return frame.width==sourceWidth&&frame.height==sourceHeight&&frame.hdrMode==hdrMode;
     }
+
+    bool useOverlayShader() const { return (includeOverlays && overlays) || bool(gameSubHud); }
 
     // ---- creation (engine thread) -------------------------------------------
     bool create(std::wstring& reason){
         std::vector<uint8_t> shader;
-        if(!convert.loadShader("RgbToNv12.dxil",shader)||!convert.create(device.Get(),shader,kSlots+2,1,2)){reason=L"录制转换着色器加载失败";return false;}
-        if(!stager.initialize(device.Get(),kSlots)){reason=L"录制描述符分配失败";return false;}
+        const bool withOverlays=useOverlayShader();
+        videoDescriptors=withOverlays?3u:1u;
+        const bool created=convert.loadShader(withOverlays?"RecordHudNv12.dxil":"RgbToNv12.dxil",shader)
+            && (withOverlays
+                ? convert.create(device.Get(),shader,kSlots*videoDescriptors+2,videoDescriptors,2,16,0,true)
+                : convert.create(device.Get(),shader,kSlots*videoDescriptors+2,videoDescriptors,2));
+        if(!created){
+            reason=withOverlays?L"无法加载录制字幕/HUD 合成着色器":L"录制转换着色器加载失败";return false;
+        }
+        if(!stager.initialize(device.Get(),kSlots*videoDescriptors)){reason=L"录制描述符分配失败";return false;}
         const bool hdr=hdrMode!=0;
         y=pipeline::makeTexture(device.Get(),width,height,hdr?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,true);
         uv=pipeline::makeTexture(device.Get(),width/2,height/2,hdr?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,true);
         if(!y||!uv){reason=L"录制显存分配失败";return false;}
-        pipeline::makeUav(device.Get(),y.Get(),hdr?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,pipeline::cpuHandleOf(convert,kSlots));
-        pipeline::makeUav(device.Get(),uv.Get(),hdr?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,pipeline::cpuHandleOf(convert,kSlots+1));
+        pipeline::makeUav(device.Get(),y.Get(),hdr?DXGI_FORMAT_R16_UNORM:DXGI_FORMAT_R8_UNORM,pipeline::cpuHandleOf(convert,kSlots*videoDescriptors));
+        pipeline::makeUav(device.Get(),uv.Get(),hdr?DXGI_FORMAT_R16G16_UNORM:DXGI_FORMAT_R8G8_UNORM,pipeline::cpuHandleOf(convert,kSlots*videoDescriptors+1));
         for(auto& slot:slots){
             if(nvenc){
                 slot.nv12=pipeline::makeTexture(device.Get(),width,height,hdr?DXGI_FORMAT_P010:DXGI_FORMAT_NV12,false);
@@ -600,33 +713,212 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     }
 
     // ---- capture (engine thread) ---------------------------------------------
+    static void hudBarrier(ID3D12GraphicsCommandList* list, ID3D12Resource* texture,
+                           D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition={texture,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,before,after};
+        list->ResourceBarrier(1,&b);
+    }
+
+    void prepareOverlayLayer(ID3D12GraphicsCommandList* list,Slot& slot,OverlayLayer& layer,
+                             ComPtr<ID3D12Resource>& uploadBuf,const std::shared_ptr<const GpuOverlayImage>& img,
+                             UINT srvDescriptor,float rectOut[4],bool& active) {
+        rectOut[0]=rectOut[1]=rectOut[2]=rectOut[3]=0.0f;
+        active=false;
+        layer.pendingSerial=0;
+        if(img&&img->valid()){
+            const DXGI_FORMAT texFmt=img->format==OverlayPixelFormat::Bgra8Premultiplied
+                ?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
+            if(!layer.texture||layer.width!=img->rectW||layer.height!=img->rectH||layer.format!=texFmt){
+                if(layer.texture)slot.retired.push_back(std::move(layer.texture));
+                layer.texture=pipeline::makeTexture(device.Get(),img->rectW,img->rectH,texFmt,false);
+                if(layer.texture){
+                    layer.width=img->rectW;layer.height=img->rectH;layer.format=texFmt;layer.uploadedSerial=0;
+                }else{
+                    layer.width=0;layer.height=0;layer.format=DXGI_FORMAT_UNKNOWN;layer.uploadedSerial=0;
+                }
+            }
+            if(layer.texture){
+                bool ready=true;
+                if(layer.uploadedSerial!=img->serial){
+                    const size_t rowBytes=size_t(img->rectW)*4u;
+                    const UINT pitch=(UINT(rowBytes)+D3D12_TEXTURE_DATA_PITCH_ALIGNMENT-1u)&~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT-1u);
+                    const uint64_t requiredBytes=uint64_t(pitch)*uint64_t(img->rectH);
+                    if(!uploadBuf||uploadBuf->GetDesc().Width<requiredBytes){
+                        if(uploadBuf)slot.retired.push_back(std::move(uploadBuf));
+                        const uint64_t allocBytes=std::max<uint64_t>((requiredBytes+65535ull)&~65535ull,65536ull);
+                        uploadBuf=pipeline::makeUploadBuffer(device.Get(),allocBytes);
+                    }
+                    void* mapped=nullptr;
+                    const D3D12_RANGE noRead{0,0};
+                    if(uploadBuf&&SUCCEEDED(uploadBuf->Map(0,&noRead,&mapped))&&mapped){
+                        auto* dst=static_cast<uint8_t*>(mapped);
+                        const uint8_t* src=img->pixels.data();
+                        for(uint32_t row=0;row<img->rectH;++row)
+                            std::memcpy(dst+size_t(pitch)*row,src+rowBytes*row,rowBytes);
+                        const D3D12_RANGE written{0,size_t(requiredBytes)};
+                        uploadBuf->Unmap(0,&written);
+                        D3D12_TEXTURE_COPY_LOCATION from{},to{};
+                        from.pResource=uploadBuf.Get();from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                        from.PlacedFootprint.Footprint={texFmt,img->rectW,img->rectH,1,pitch};
+                        to.pResource=layer.texture.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                        hudBarrier(list,layer.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+                        list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                        hudBarrier(list,layer.texture.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        layer.pendingSerial=img->serial;
+                    }else{
+                        ready=false;
+                    }
+                }else{
+                    hudBarrier(list,layer.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                }
+                if(ready){
+                    active=true;
+                    rectOut[0]=float(img->rectX)/float(img->canvasWidth);
+                    rectOut[1]=float(img->rectY)/float(img->canvasHeight);
+                    rectOut[2]=float(img->rectW)/float(img->canvasWidth);
+                    rectOut[3]=float(img->rectH)/float(img->canvasHeight);
+                }
+            }
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC osrv{};
+        osrv.Format=active?layer.format:DXGI_FORMAT_R8G8B8A8_UNORM;
+        osrv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        osrv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        osrv.Texture2D.MipLevels=1;
+        stager.stageSrv(active?layer.texture.Get():nullptr,&osrv,convert.heap.Get(),srvDescriptor);
+    }
+
+    bool prepareLegacyHud(ID3D12GraphicsCommandList* list,Slot& slot,UINT descriptor,float rectOut[4],bool& draw) {
+        rectOut[0]=rectOut[1]=rectOut[2]=rectOut[3]=0.0f;
+        draw=false;
+        pendingLegacyHud.reset();
+        auto image=gameSubHud->snapshot();
+        draw=image&&image->extent==RecordingHud::pack(sourceWidth,sourceHeight);
+        if(draw){
+            constexpr auto format=DXGI_FORMAT_R8G8B8A8_UNORM;
+            if(!hudLayer.texture||hudLayer.width!=sourceWidth||hudLayer.height!=sourceHeight||hudLayer.format!=format){
+                if(hudLayer.texture)slot.retired.push_back(std::move(hudLayer.texture));
+                hudLayer.texture=pipeline::makeTexture(device.Get(),sourceWidth,sourceHeight,format,false);
+                if(!hudLayer.texture)return false;
+                hudLayer.width=sourceWidth;hudLayer.height=sourceHeight;hudLayer.format=format;
+                uploadedLegacyHud.reset();
+            }
+            if(image!=uploadedLegacyHud){
+                const size_t row=size_t(sourceWidth)*4;
+                const UINT pitch=(UINT(row)+D3D12_TEXTURE_DATA_PITCH_ALIGNMENT-1)&~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT-1);
+                const size_t bytes=size_t(pitch)*sourceHeight;
+                if(!slot.hudUpload||slot.hudUpload->GetDesc().Width<bytes){
+                    if(slot.hudUpload)slot.retired.push_back(std::move(slot.hudUpload));
+                    slot.hudUpload=pipeline::makeUploadBuffer(device.Get(),bytes);
+                }
+                if(!slot.hudUpload)return false;
+                void* mapped=nullptr;
+                const D3D12_RANGE noRead{0,0};
+                if(FAILED(slot.hudUpload->Map(0,&noRead,&mapped)))return false;
+                for(UINT yRow=0;yRow<sourceHeight;++yRow)
+                    std::memcpy(static_cast<uint8_t*>(mapped)+size_t(pitch)*yRow,image->rgba.data()+row*yRow,row);
+                const D3D12_RANGE written{0,bytes};
+                slot.hudUpload->Unmap(0,&written);
+                D3D12_TEXTURE_COPY_LOCATION from{},to{};
+                from.pResource=slot.hudUpload.Get();from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                from.PlacedFootprint.Footprint={format,sourceWidth,sourceHeight,1,pitch};
+                to.pResource=hudLayer.texture.Get();to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                hudBarrier(list,hudLayer.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST);
+                list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+                hudBarrier(list,hudLayer.texture.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                pendingLegacyHud=std::move(image);
+            }else{
+                hudBarrier(list,hudLayer.texture.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            rectOut[0]=0.0f;rectOut[1]=0.0f;rectOut[2]=1.0f;rectOut[3]=1.0f;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format=DXGI_FORMAT_R8G8B8A8_UNORM;view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;view.Texture2D.MipLevels=1;
+        stager.stageSrv(draw?hudLayer.texture.Get():nullptr,&view,convert.heap.Get(),descriptor);
+        return true;
+    }
+
     bool capture(ID3D12GraphicsCommandList* list,const PresentCapture::Frame& frame,int64_t nowUs){
         if(closing.load()||!encoderReady.load())return false;
+        const int64_t origin=t0Us.load();
+        const int64_t cfrIndex=cfr&&origin?RecordingGrid(fps).indexAt(nowUs-origin):0;
+        // Select at most one eligible picture per output tick before any GPU work.
+        if(cfr&&cfrIndex<=lastCfrInput)return false;
         if(backlogBytes.load()>=kBacklogFailBytes){fail(L"磁盘写入跟不上录制，已停止录制（请换更快的磁盘或降低码率）");return false;}
         if(backlogBytes.load()>=kBacklogSkipBytes){++dropped;return false;}
         int index=-1;
-        for(unsigned i=0;i<kSlots;++i){int expected=0;if(slots[i].state.compare_exchange_strong(expected,1)){index=int(i);break;}}
+        for(unsigned i=0;i<kSlots;++i){
+            auto& slot=slots[i];
+            // A CFR candidate can lose before its GPU conversion completed.
+            // The engine reclaims its descriptor and texture only after the fence.
+            if(cfr&&slot.state.load()==3&&slot.fence->GetCompletedValue()>=slot.value)releaseSlot(i);
+            int expected=0;
+            if(slot.state.compare_exchange_strong(expected,1)){index=int(i);break;}
+        }
         if(index<0){++dropped;return false;}
         auto& slot=slots[size_t(index)];
-        if(!t0Us.load())t0Us=nowUs;
-        int64_t pts=nowUs-t0Us.load();
-        if(pts<=lastPtsUs)pts=lastPtsUs+1;
-        lastPtsUs=pts;slot.ptsUs=pts;
+        const UINT videoSrv=UINT(index)*videoDescriptors;
+        const bool withOverlays=useOverlayShader();
+        float subRect[4]{},hudRect[4]{};
+        bool drawSub=false,drawHud=false;
+        if(includeOverlays&&overlays){
+            std::shared_ptr<const GpuOverlayImage> subImage,hudImage;
+            if(auto sub=overlays->subtitles.snapshot();sub&&sub->valid())subImage=std::move(sub);
+            if(auto hud=overlays->gameSubHud.snapshot();hud&&hud->valid())hudImage=std::move(hud);
+            prepareOverlayLayer(list,slot,subLayer,slot.subUpload,subImage,videoSrv+1u,subRect,drawSub);
+            prepareOverlayLayer(list,slot,hudLayer,slot.hudUpload,hudImage,videoSrv+2u,hudRect,drawHud);
+        }else if(gameSubHud){
+            if(gameSubHud->failed.load()){
+                slot.state=0;
+                fail(L"增强 HUD 无法合成，已停止录制。关闭「录制时包含 GameSub HUD」可继续录制原画面。");
+                return false;
+            }
+            prepareOverlayLayer(list,slot,subLayer,slot.subUpload,{},videoSrv+1u,subRect,drawSub);
+            if(!prepareLegacyHud(list,slot,videoSrv+2u,hudRect,drawHud)){
+                slot.state=0;
+                fail(L"增强 HUD 无法合成，已停止录制。关闭「录制时包含 GameSub HUD」可继续录制原画面。");
+                return false;
+            }
+        }
+        if(cfr){
+            // Establish the origin when this GPU work is submitted.
+            slot.ptsUs=origin?RecordingGrid(fps).timeUs(cfrIndex):nowUs;
+        }else{
+            if(!origin)t0Us=nowUs;
+            int64_t pts=origin?nowUs-origin:0;
+            if(pts<=lastPtsUs)pts=lastPtsUs+1;
+            lastPtsUs=pts;slot.ptsUs=pts;
+        }
         // Per-frame SRV through the staging heap (GpuPassUtils.h driver note:
         // a direct SRV write into a shader-visible heap can corrupt Present).
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};view.Format=frame.format;view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;view.Texture2D.MipLevels=1;
-        stager.stageSrv(frame.texture,&view,convert.heap.Get(),UINT(index));
+        stager.stageSrv(frame.texture,&view,convert.heap.Get(),videoSrv);
         D3D12_RESOURCE_BARRIER source{};source.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;source.Transition.pResource=frame.texture;
         source.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         source.Transition.StateBefore=D3D12_RESOURCE_STATE_COMMON;source.Transition.StateAfter=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         list->ResourceBarrier(1,&source);
         states.transition(list,y.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         states.transition(list,uv.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        // reserved.x = HDR mode, reserved.y = output dither step (RgbToNv12.hlsl).
-        const float constants[8]={std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(hdrMode),frame.ditherStep,0,0,0,0};
-        convert.bind(list,constants,pipeline::gpuHandleOf(convert,UINT(index)).ptr,pipeline::gpuHandleOf(convert,kSlots).ptr);
+        if(withOverlays){
+            const float constants[16]={
+                std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(hdrMode),frame.ditherStep,
+                std::bit_cast<float>(sourceWidth),std::bit_cast<float>(sourceHeight),0.0f,0.0f,
+                subRect[0],subRect[1],subRect[2],subRect[3],
+                hudRect[0],hudRect[1],hudRect[2],hudRect[3]
+            };
+            convert.bind(list,constants,pipeline::gpuHandleOf(convert,videoSrv).ptr,pipeline::gpuHandleOf(convert,kSlots*videoDescriptors).ptr);
+        }else{
+            const float constants[8]={std::bit_cast<float>(width),std::bit_cast<float>(height),std::bit_cast<float>(hdrMode),frame.ditherStep,
+                std::bit_cast<float>(sourceWidth),std::bit_cast<float>(sourceHeight),0.0f,0.0f};
+            convert.bind(list,constants,pipeline::gpuHandleOf(convert,videoSrv).ptr,pipeline::gpuHandleOf(convert,kSlots*videoDescriptors).ptr);
+        }
         list->Dispatch((width+15)/16,(height+15)/16,1);
+        if(drawSub&&subLayer.texture)hudBarrier(list,subLayer.texture.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+        if(drawHud&&hudLayer.texture)hudBarrier(list,hudLayer.texture.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
         states.uavBarrier(list,y.Get());states.uavBarrier(list,uv.Get());
         states.transition(list,y.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
         states.transition(list,uv.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -663,6 +955,17 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     void submittedPending(ID3D12Fence* fence,uint64_t value){
         if(pending<0)return;
         auto& slot=slots[size_t(pending)];pending=-1;
+        if(subLayer.pendingSerial){subLayer.uploadedSerial=subLayer.pendingSerial;subLayer.pendingSerial=0;}
+        if(hudLayer.pendingSerial){hudLayer.uploadedSerial=hudLayer.pendingSerial;hudLayer.pendingSerial=0;}
+        if(pendingLegacyHud)uploadedLegacyHud=std::move(pendingLegacyHud);
+        if(cfr){
+            if(!t0Us.load()){
+                t0Us=slot.ptsUs;
+                slot.ptsUs=0;
+                if(closing.load())endUs=0;
+            }
+            lastCfrInput=RecordingGrid(fps).indexAt(slot.ptsUs);
+        }
         slot.fence=fence;slot.value=value;slot.state=2;
         {std::lock_guard lock(jobMutex);if(!encoderFinished.load())jobs.push_back(unsigned(&slot-slots.data()));}
         jobCv.notify_one();
@@ -671,10 +974,19 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     }
     void discardPending(){
         if(pending<0)return;
+        // A submitted conversion leaves both textures in COPY_SOURCE. If the
+        // first recorded list was never submitted, both are still in COMMON.
+        if(frames.load(std::memory_order_relaxed)==0){
+            states.set(y.Get(),D3D12_RESOURCE_STATE_COMMON);
+            states.set(uv.Get(),D3D12_RESOURCE_STATE_COMMON);
+        }
+        subLayer.pendingSerial=0;
+        hudLayer.pendingSerial=0;
+        pendingLegacyHud.reset();
         slots[size_t(pending)].state=0;pending=-1;
         if(closing.load())closeJobs();
     }
-    void releaseSlot(unsigned index){slots[index].fence.Reset();slots[index].state=0;}
+    void releaseSlot(unsigned index){slots[index].retired.clear();slots[index].fence.Reset();slots[index].state=0;}
 
     // ---- encoder thread -------------------------------------------------------
     void publishHeaders(std::vector<uint8_t> bytes,std::wstring name){
@@ -684,11 +996,68 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         encoderReady=true;
     }
     void pushVideo(std::vector<uint8_t> data,int64_t ptsUs,bool key){
+        if(cfr&&RecordingGrid(fps).indexAt(ptsUs)!=cfrPackets++){
+            fail(L"恒定帧率录制无法赶上录制时钟，已停止");
+            return;
+        }
         const size_t size=data.size();
         // Publish the size before the writer can take the packet. Otherwise
         // it can subtract first, underflow size_t and stop a healthy recording.
         {std::lock_guard lock(outMutex);videoPackets.push_back({std::move(data),ptsUs,key});backlogBytes+=size;}
         outCv.notify_one();
+    }
+    // Keep the prior GPU slot for any missing ticks before the next picture.
+    // The worker advances the same grid if the source stops presenting.
+    template<class Encode> void encodeCfr(Encode&& encode){
+        const RecordingGrid grid(fps);
+        std::optional<unsigned> previous;
+        int64_t nextIndex=0;
+        bool previousUsed=false;
+        while(!failed.load()){
+            std::optional<unsigned> incoming;
+            bool closed=false;
+            {
+                std::unique_lock lock(jobMutex);
+                const auto ready=[&]{return !jobs.empty()||jobsClosed;};
+                if(previous){
+                    const int64_t until=t0Us.load()+grid.deadlineUs(nextIndex)-sink::recordingClockUs();
+                    if(until>0)jobCv.wait_for(lock,std::chrono::microseconds(until),ready);
+                }else jobCv.wait(lock,ready);
+                if(!jobs.empty()){incoming=jobs.front();jobs.pop_front();}
+                else closed=jobsClosed;
+            }
+            if(failed.load())break;
+            if(previous){
+                const int64_t end=closed?std::max<int64_t>(0,endUs.load()):sink::recordingClockUs()-t0Us.load();
+                const int64_t until=incoming?grid.indexAt(slots[*incoming].ptsUs):
+                    std::max<int64_t>(closed?1:0,grid.indexAt(end));
+                if(until-nextIndex>int64_t(fps)*kCfrMaxCatchupSeconds){
+                    fail(L"恒定帧率录制无法赶上录制时钟，已停止");
+                    break;
+                }
+                for(;nextIndex<until&&!failed.load();++nextIndex){
+                    if(backlogBytes.load()>=kBacklogFailBytes){
+                        fail(L"磁盘写入跟不上录制，已停止录制（请换更快的磁盘或降低码率）");
+                        break;
+                    }
+                    if(!encode(*previous,grid.timeUs(nextIndex)))break;
+                    if(previousUsed)++cfrRepeated;
+                    previousUsed=true;
+                }
+                if(failed.load())break;
+                if(incoming||closed){
+                    auto& slot=slots[*previous];
+                    if(!previousUsed){
+                        ++cfrDropped;
+                        if(slot.fence&&slot.fence->GetCompletedValue()<slot.value)slot.state=3;
+                        else releaseSlot(*previous);
+                    }else releaseSlot(*previous);
+                    previous.reset();
+                }
+            }
+            if(closed)break;
+            if(incoming){previous=incoming;previousUsed=false;}
+        }
     }
     void encoderMain(){
         if(nvenc)encodeNvenc();else encodeMediaFoundation();
@@ -717,6 +1086,22 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         if(multipass||psychoAq)veyra::log::info("live-recorder",std::format("encoder tuning multipass={} psychoAq={} applied={}",multipass,psychoAq,config.multipass||config.psychoAq));
         publishHeaders(encoder.headers(),encoder.describe());
         veyra::log::info("live-recorder",std::format("encoder ready {} path={}",utf8(encoder.describe()),name()));
+        if(cfr){
+            encodeCfr([&](unsigned index,int64_t ptsUs){
+                const auto& slot=slots[index];
+                sink::NvencLiveEncoder::Packet packet;bool ready=false;
+                // The same input resource can be submitted again only after
+                // the previous encode has completed and released its output.
+                if(!encoder.submit(index,slot.fence.Get(),slot.value,ptsUs)||
+                   !encoder.takeOldest(packet,true,kGpuWaitMs,ready)||!ready){
+                    fail(L"NVENC 编码失败："+encoder.lastError());return false;
+                }
+                pushVideo(std::move(packet.data),packet.ptsUs,packet.key);
+                return true;
+            });
+            encoder.close();
+            return;
+        }
         for(;;){
             std::vector<unsigned> batch;bool closed=false;
             {
@@ -751,17 +1136,54 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     void encodeMediaFoundation(){
         const bool com=SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED));
         {
+            bool headersPublished=false;
             auto encoder=sink::createMediaFoundationLiveEncoder();
             sink::EncoderConfig config;config.hevc=hevc;config.fpsNum=fps;config.fpsDen=1;config.bitrateMbps=bitrateMbps;
             config.rateControl=sink::ExportRateControl::Vbr;config.adapterVendorId=vendor;config.drainTimeoutMs=kGpuWaitMs;
             config.adapterLuid=std::bit_cast<uint64_t>(device->GetAdapterLuid());
-            auto writer=[this](const uint8_t* bytes,size_t size,int64_t ptsUs,bool key){pushVideo(std::vector<uint8_t>(bytes,bytes+size),ptsUs,key);return true;};
+            auto writer=[this,encoderPtr=encoder.get(),&headersPublished](const uint8_t* bytes,size_t size,int64_t ptsUs,bool key){
+                if(!headersPublished){
+                    auto h=encoderPtr->liveHeaders();
+                    if(h.empty()){
+                        fail(L"编码器未输出视频参数集（SPS/PPS）");
+                        return false;
+                    }
+                    publishHeaders(std::move(h),encoderPtr->liveDescription());
+                    headersPublished=true;
+                }
+                pushVideo(std::vector<uint8_t>(bytes,bytes+size),ptsUs,key);
+                return true;
+            };
             if(!encoder->openLive(width,height,config,writer)){fail(L"系统硬件编码器无法开始录制："+encoder->liveError());}
             else{
-                publishHeaders(encoder->liveHeaders(),encoder->liveDescription());
-                veyra::log::info("live-recorder",std::format("encoder ready {} path={}",utf8(encoder->liveDescription()),name()));
+                auto initHeaders=encoder->liveHeaders();
+                if(!initHeaders.empty()){
+                    publishHeaders(std::move(initHeaders),encoder->liveDescription());
+                    headersPublished=true;
+                    veyra::log::info("live-recorder",std::format("encoder ready {} path={}",utf8(encoder->liveDescription()),name()));
+                }else{
+                    {std::lock_guard lock(textMutex);encoderName=encoder->liveDescription();}
+                    encoderReady=true;
+                    veyra::log::info("live-recorder",std::format("encoder ready (deferred headers) {} path={}",utf8(encoder->liveDescription()),name()));
+                }
                 HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-                for(;;){
+                auto encode=[&](unsigned index,int64_t ptsUs){
+                    auto& slot=slots[index];
+                    if(slot.fence->GetCompletedValue()<slot.value&&(!event||FAILED(slot.fence->SetEventOnCompletion(slot.value,event))||WaitForSingleObject(event,kGpuWaitMs)!=WAIT_OBJECT_0)){
+                        fail(L"录制画面回读超时");return false;
+                    }
+                    void* yData=nullptr;void* uvData=nullptr;
+                    const D3D12_RANGE yRange{0,size_t(slot.yPitch)*height},uvRange{0,size_t(slot.uvPitch)*(height/2)};
+                    bool ok=SUCCEEDED(slot.yRead->Map(0,&yRange,&yData))&&SUCCEEDED(slot.uvRead->Map(0,&uvRange,&uvData));
+                    if(ok)ok=encoder->encodeNv12(static_cast<const uint8_t*>(yData),slot.yPitch,static_cast<const uint8_t*>(uvData),slot.uvPitch,ptsUs);
+                    const D3D12_RANGE none{0,0};
+                    if(yData)slot.yRead->Unmap(0,&none);
+                    if(uvData)slot.uvRead->Unmap(0,&none);
+                    if(!ok)fail(L"系统硬件编码失败："+encoder->liveError());
+                    return ok;
+                };
+                if(cfr)encodeCfr(encode);
+                else for(;;){
                     unsigned index=0;
                     {
                         std::unique_lock lock(jobMutex);
@@ -769,19 +1191,9 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
                         if(jobs.empty())break;
                         index=jobs.front();jobs.pop_front();
                     }
-                    auto& slot=slots[index];
-                    if(slot.fence->GetCompletedValue()<slot.value&&(!event||FAILED(slot.fence->SetEventOnCompletion(slot.value,event))||WaitForSingleObject(event,kGpuWaitMs)!=WAIT_OBJECT_0)){
-                        fail(L"录制画面回读超时");releaseSlot(index);break;
-                    }
-                    void* yData=nullptr;void* uvData=nullptr;
-                    const D3D12_RANGE yRange{0,size_t(slot.yPitch)*height},uvRange{0,size_t(slot.uvPitch)*(height/2)};
-                    bool ok=SUCCEEDED(slot.yRead->Map(0,&yRange,&yData))&&SUCCEEDED(slot.uvRead->Map(0,&uvRange,&uvData));
-                    if(ok)ok=encoder->encodeNv12(static_cast<const uint8_t*>(yData),slot.yPitch,static_cast<const uint8_t*>(uvData),slot.uvPitch,slot.ptsUs);
-                    const D3D12_RANGE none{0,0};
-                    if(yData)slot.yRead->Unmap(0,&none);
-                    if(uvData)slot.uvRead->Unmap(0,&none);
+                    const bool ok=encode(index,slots[index].ptsUs);
+                    if(!ok)break;
                     releaseSlot(index);
-                    if(!ok){fail(L"系统硬件编码失败："+encoder->liveError());break;}
                 }
                 if(event)CloseHandle(event);
                 if(!failed.load()&&!encoder->finishLive())fail(L"系统硬件编码器收尾失败："+encoder->liveError());
@@ -845,7 +1257,7 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         if(avformat_alloc_output_context2(&mux,nullptr,"mp4",nullptr)<0||!mux){fail(L"无法创建录制封装器");return false;}
         auto* videoStream=avformat_new_stream(mux,nullptr);
         if(!videoStream){fail(L"无法创建录制视频流");return false;}
-        videoStream->time_base=AVRational{1,1000000};
+        videoStream->time_base=AVRational{1,cfr?int(fps):1000000};
         videoStream->avg_frame_rate=AVRational{int(fps),1};
         if(!setVideoParameters(videoStream->codecpar,width,height,hdrMode,hevc,extradata)){fail(L"无法写入录制文件头");return false;}
         for(unsigned i=0;i<trackCount;++i){
@@ -860,14 +1272,20 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         // Fragmented MP4: every fragment is playable on its own, so an
         // interrupted recording keeps what was written.
         AVDictionary* options=nullptr;
-        av_dict_set(&options,"movflags",originUs?"frag_keyframe+delay_moov+default_base_moof":"frag_keyframe+empty_moov+default_base_moof",0);
+        av_dict_set(&options,"movflags",(cfr||originUs)?"frag_keyframe+delay_moov+default_base_moof":"frag_keyframe+empty_moov+default_base_moof",0);
+        if(cfr){
+            // Keep video starting at frame zero; an edit list trims negative
+            // AAC priming without lengthening the first video sample.
+            mux->avoid_negative_ts=AVFMT_AVOID_NEG_TS_DISABLED;
+            av_dict_set(&options,"use_editlist","1",0);
+        }
         rc=avformat_write_header(mux,&options);
         av_dict_free(&options);
         if(rc<0){fail(L"无法写入录制文件头："+avError(rc));return false;}
         file.headerWritten=true;
         {std::lock_guard lock(textMutex);currentPath=destination;}
-        veyra::log::info("live-recorder",std::format("file open path={} extent={}x{} codec={} hdr={} fps={} bitrateMbps={} audio={} sound={} microphone={} tracks={}",
-            utf8(destination),width,height,hevc?"HEVC":"H264",hdrMode,fps,bitrateMbps,audio.load(),sound,microphone?(microphoneTrack?"track":"mixed"):"off",trackCount));
+        veyra::log::info("live-recorder",std::format("file open path={} extent={}x{} codec={} hdr={} fps={} cfr={} bitrateMbps={} audio={} sound={} microphone={} tracks={}",
+            utf8(destination),width,height,hevc?"HEVC":"H264",hdrMode,fps,int(cfr),bitrateMbps,audio.load(),sound,microphone?(microphoneTrack?"track":"mixed"):"off",trackCount));
         return true;
     }
     bool finishFile(OutputFile& out){
@@ -877,7 +1295,17 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         freeOutput(out);
         if(ok&&out.frames){
             ++savedFiles;
-            std::lock_guard lock(textMutex);savedPath=out.path;
+            {std::lock_guard lock(textMutex);savedPath=out.path;}
+            ++indexing;
+            indexers.emplace_back([this,path=out.path]{
+                const auto began=std::chrono::steady_clock::now();
+                std::wstring reason;
+                const bool indexed=indexRecording(path,reason);
+                const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count();
+                if(indexed)veyra::log::info("live-recorder",std::format("part indexed path={} ms={}",utf8(path),ms));
+                else veyra::log::warn("live-recorder",std::format("part left fragmented path={} ms={} reason={}",utf8(path),ms,utf8(reason)));
+                --indexing;
+            });
         }else if(!out.frames&&out.headerWritten){
             std::error_code code;
             std::filesystem::remove(out.path,code);
@@ -909,7 +1337,7 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     bool openReplay(std::vector<uint8_t> extradata){
         openSound();
         ReplayBuffer::VideoFormat format;
-        format.width=width;format.height=height;format.hdrMode=hdrMode;format.fps=fps;format.hevc=hevc;format.extradata=std::move(extradata);
+        format.width=width;format.height=height;format.hdrMode=hdrMode;format.fps=fps;format.hevc=hevc;format.cfr=cfr;format.extradata=std::move(extradata);
         std::vector<ReplayBuffer::AudioFormat> sounds;
         for(unsigned i=0;i<trackCount;++i)sounds.push_back({tracks[i].parameters,tracks[i].name});
         replay->setFormat(std::move(format),std::move(sounds));
@@ -922,9 +1350,12 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         if(!out||av_new_packet(out,int(packet.data.size()))<0){av_packet_free(&out);return false;}
         std::memcpy(out->data,packet.data.data(),packet.data.size());
         const auto* videoStream=file.mux->streams[0];
-        out->stream_index=videoStream->index;out->pts=out->dts=packet.ptsUs-file.originUs;out->duration=std::max<int64_t>(1,durationUs);
+        out->stream_index=videoStream->index;
+        const RecordingGrid grid(fps);
+        out->pts=out->dts=cfr?grid.indexAt(packet.ptsUs)-grid.indexAt(file.originUs):packet.ptsUs-file.originUs;
+        out->duration=cfr?1:std::max<int64_t>(1,durationUs);
         if(packet.key)out->flags|=AV_PKT_FLAG_KEY;
-        av_packet_rescale_ts(out,AVRational{1,1000000},videoStream->time_base);
+        av_packet_rescale_ts(out,AVRational{1,cfr?int(fps):1000000},videoStream->time_base);
         if(out->dts<=file.lastDts)out->pts=out->dts=file.lastDts+1;
         file.lastDts=out->dts;
         const int rc=av_interleaved_write_frame(file.mux,out);
@@ -954,7 +1385,7 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
     }
     bool processAudio(bool final,int64_t endTimeUs){
         const int64_t t0=t0Us.load();
-        const bool limitToVideo=splitAfterUs||splitAfterBytes;
+        const bool limitToVideo=cfr||splitAfterUs||splitAfterBytes;
         if(sound&&!soundLane.process(final,endTimeUs,t0,limitToVideo))return false;
         if(microphone&&!micLane.process(final,endTimeUs,t0,limitToVideo))return false;
         if(!t0)return true;
@@ -984,6 +1415,8 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         bool ok=!extradata.empty()&&(replay?openReplay(std::move(extradata)):openFile(extradata,path,0));
         std::optional<VideoPacket> held;
         const int64_t frameUs=1000000/std::max(1u,fps);
+        const RecordingGrid grid(fps);
+        const auto pictureEnd=[&](int64_t ptsUs){return grid.timeUs(grid.indexAt(ptsUs)+1);};
         while(ok){
             std::deque<VideoPacket> batch;bool ended=false;
             {
@@ -997,13 +1430,18 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
                 if(replay){
                     if(!originSet){replay->setOrigin(t0Us.load());originSet=true;}
                     ++videoWritten;writtenUs=packet.ptsUs;
-                    replay->pushVideo({std::make_shared<const std::vector<uint8_t>>(std::move(packet.data)),packet.ptsUs,0,packet.key});
+                    const int64_t duration=cfr?pictureEnd(packet.ptsUs)-packet.ptsUs:0;
+                    replay->pushVideo({std::make_shared<const std::vector<uint8_t>>(std::move(packet.data)),packet.ptsUs,duration,packet.key},
+                        cfrRepeated.load(),cfrDropped.load());
                     continue;
                 }
                 if(ok&&held)ok=writeVideo(*held,packet.ptsUs-held->ptsUs)&&rotateFile(extradata,packet);
                 held=std::move(packet);
             }
-            if(ok&&audio)ok=processAudio(false,held?held->ptsUs:0);
+            if(ok&&audio){
+                const int64_t latest=held?held->ptsUs:cfr&&videoWritten.load()?writtenUs.load():0;
+                ok=processAudio(false,latest);
+            }
             if(!ok){fail(replay?L"即时回放写入失败":L"写入录制文件失败（磁盘已满或没有写入权限？）");break;}
             if(ended)break;
         }
@@ -1011,14 +1449,14 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
         {std::lock_guard lock(outMutex);for(auto& packet:videoPackets)backlogBytes-=packet.data.size();videoPackets.clear();}
         if(replay){
             int64_t end=endUs.load();
-            if(videoWritten.load())end=std::max(end,writtenUs.load()+frameUs);
+            if(videoWritten.load())end=cfr?pictureEnd(writtenUs.load()):std::max(end,writtenUs.load()+frameUs);
             if(ok&&audio&&videoWritten.load())ok=processAudio(true,end);
             replay->finish(std::max<int64_t>(end,0));
             veyra::log::info("live-recorder",std::format("replay buffer closed videoFrames={} seconds={:.2f} audioGaps={} audioOverflow={} microphoneGaps={} microphoneOverflow={} dropped={} ok={}",
                 videoWritten.load(),double(std::max<int64_t>(end,0))/1e6,soundLane.gaps.load(),soundLane.overflow.load(),micLane.gaps.load(),micLane.overflow.load(),dropped.load(),ok));
         }else if(file.headerWritten||previousFile.headerWritten){
             int64_t end=endUs.load();
-            if(held)end=std::max(end,held->ptsUs+frameUs);
+            if(held)end=cfr?pictureEnd(held->ptsUs):std::max(end,held->ptsUs+frameUs);
             if(ok&&held)ok=writeVideo(*held,end-held->ptsUs);
             if(ok&&audio&&videoWritten.load())ok=processAudio(true,end);
             const bool previousOk=finishFile(previousFile);
@@ -1028,8 +1466,8 @@ struct LiveRecorder::Segment final : sink::RecordingAudioSink, MicrophoneSink {
             if(!videoWritten.load()){
                 setNote(L"没有录到画面，未保存文件");
             }
-            veyra::log::info("live-recorder",std::format("file closed path={} videoFrames={} seconds={:.2f} originUs={} audio={} audioGaps={} audioOverflow={} microphoneGaps={} microphoneOverflow={} dropped={} ok={}",
-                utf8(path),videoWritten.load(),double(end)/1e6,t0Us.load(),audio.load(),soundLane.gaps.load(),soundLane.overflow.load(),micLane.gaps.load(),micLane.overflow.load(),dropped.load(),ok));
+            veyra::log::info("live-recorder",std::format("file closed path={} videoFrames={} seconds={:.2f} originUs={} audio={} audioGaps={} audioOverflow={} microphoneGaps={} microphoneOverflow={} dropped={} ok={} cfr={} fps={} cfrRepeated={} cfrDropped={}",
+                utf8(path),videoWritten.load(),double(end)/1e6,t0Us.load(),audio.load(),soundLane.gaps.load(),soundLane.overflow.load(),micLane.gaps.load(),micLane.overflow.load(),dropped.load(),ok,int(cfr),fps,cfrRepeated.load(),cfrDropped.load()));
         }
         releaseMux();
         writerFinished=true;
@@ -1051,7 +1489,7 @@ struct LiveRecorder::State {
     mutable std::mutex m;
     bool replayMode=false;
     RecordingSettings settings;
-    bool armed=false;
+    std::atomic<bool> armed{false};
     std::shared_ptr<Segment> current,pendingCapture;
     std::vector<std::shared_ptr<Segment>> finishing;
     std::wstring baseName;
@@ -1069,6 +1507,7 @@ struct LiveRecorder::State {
     std::shared_ptr<ReplayBuffer> frozen;   // the last stretch before a picture change or a new session
     std::shared_ptr<ReplaySave> save;
     int64_t retryAfterUs=0;
+    std::atomic<OverlayStack*> overlays{nullptr};
 
     void retire(const std::shared_ptr<Segment>& segment,const std::wstring& why){
         if(!segment)return;
@@ -1131,6 +1570,7 @@ struct LiveRecorder::State {
 
 LiveRecorder::LiveRecorder(bool replay):s_(std::make_unique<State>()){s_->replayMode=replay;}
 LiveRecorder::~LiveRecorder(){waitIdle(8000);}
+void LiveRecorder::setOverlays(OverlayStack* overlays){s_->overlays.store(overlays,std::memory_order_release);}
 
 bool LiveRecorder::start(const RecordingSettings& settings,std::wstring& error){
     error.clear();
@@ -1141,8 +1581,9 @@ bool LiveRecorder::start(const RecordingSettings& settings,std::wstring& error){
         // Armed again with other settings: the next picture starts a new
         // stretch with them; the current one stays saveable meanwhile.
         const auto& o=s.settings;
-        const bool same=s.armed&&o.bitrateMbps==settings.bitrateMbps&&o.hevc==settings.hevc&&o.fpsLimit==settings.fpsLimit&&
+        const bool same=s.armed&&o.bitrateMbps==settings.bitrateMbps&&o.hevc==settings.hevc&&o.fpsLimit==settings.fpsLimit&&o.cfr==settings.cfr&&
             o.multipass==settings.multipass&&o.psychoAq==settings.psychoAq&&
+            o.includeOverlays==settings.includeOverlays&&
             o.audio==settings.audio&&o.microphone==settings.microphone&&o.microphoneId==settings.microphoneId&&
             o.microphoneTrack==settings.microphoneTrack&&o.replaySeconds==settings.replaySeconds&&o.replayMemoryBytes==settings.replayMemoryBytes;
         s.settings=settings;
@@ -1189,7 +1630,8 @@ void LiveRecorder::stop(const std::wstring& note){
     veyra::log::info("live-recorder",std::format("{} requested note={}",s.replayMode?"replay buffer stop":"stop",utf8(note)));
 }
 
-bool LiveRecorder::active() const{std::lock_guard lock(s_->m);return s_->armed;}
+bool LiveRecorder::active() const{return s_->armed.load(std::memory_order_acquire);}
+bool LiveRecorder::blocksPrepareAhead() const{return active();}
 
 RecordingStatus LiveRecorder::status() const{
     auto& s=*s_;
@@ -1261,9 +1703,10 @@ bool LiveRecorder::saveReplay(const std::wstring& directory,std::wstring& error)
             const bool ok=writeReplayFile(job->path,clip,reason);
             const double seconds=double(clip.endUs-clip.startUs)/1e6;
             size_t sounds=0;for(const auto& track:clip.audioPackets)sounds+=track.size();
-            veyra::log::info("live-recorder",std::format("replay saved ok={} path={} seconds={:.3f} originUs={} clipStartUs={} videoPackets={} audioPackets={} tracks={} bytes={} writeMs={} error={}",
+            veyra::log::info("live-recorder",std::format("replay saved ok={} path={} seconds={:.3f} originUs={} clipStartUs={} videoPackets={} audioPackets={} tracks={} bytes={} writeMs={} error={} cfr={} fps={} cfrRepeated={} cfrDropped={}",
                 ok,utf8(job->path),seconds,clip.originUs,clip.startUs,clip.videoPackets.size(),sounds,clip.audio.size(),clip.bytes,
-                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count(),utf8(reason)));
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-began).count(),utf8(reason),
+                int(clip.video.cfr),clip.video.fps,clip.cfrRepeated,clip.cfrDropped));
             std::lock_guard lock(job->m);
             job->ok=ok;job->error=reason;job->seconds=seconds;job->done=true;
         });
@@ -1324,9 +1767,18 @@ bool LiveRecorder::record(ID3D12GraphicsCommandList* list,const Frame& frame){
     if(s.pendingCapture){s.pendingCapture->discardPending();s.pendingCapture.reset();}
     if(s.current&&s.current->failed.load())s.reap();
     if(!s.armed)return false;
+    if(!s.replayMode&&s.settings.gameSubHud)
+        s.settings.gameSubHud->extent.store(RecordingHud::pack(frame.width,frame.height));
+    OverlayStack* overlayStack=s.overlays.load(std::memory_order_acquire);
+    if(s.settings.includeOverlays&&overlayStack&&frame.width>0&&frame.height>0){
+        const uint64_t packed=GpuOverlayMailbox::pack(frame.width,frame.height);
+        overlayStack->subtitles.extent.store(packed,std::memory_order_relaxed);
+        overlayStack->gameSubHud.extent.store(packed,std::memory_order_relaxed);
+    }
     const int64_t now=sink::recordingClockUs();
     if(s.replayMode&&!s.current&&now<s.retryAfterUs)return false;
-    if(s.settings.fpsLimit){
+    // VFR keeps its original pacing. CFR selects pictures on the encoder's grid.
+    if(s.settings.fpsLimit&&!s.settings.cfr){
         const int64_t interval=1000000/int64_t(s.settings.fpsLimit);
         if(s.nextDueUs&&now+interval/4<s.nextDueUs)return false;
         s.nextDueUs=(s.nextDueUs&&now-s.nextDueUs<interval)?s.nextDueUs+interval:now+interval;
@@ -1338,7 +1790,7 @@ bool LiveRecorder::record(ID3D12GraphicsCommandList* list,const Frame& frame){
             s.retire(s.current,{});s.current.reset();return false;
         }
         veyra::log::info("live-recorder",std::format("picture changed {}x{} hdr={} -> {}x{} hdr={}; continuing in a new {}",
-            s.current->width,s.current->height,s.current->hdrMode,frame.width,frame.height,frame.hdrMode,s.replayMode?"replay buffer":"file"));
+            s.current->sourceWidth,s.current->sourceHeight,s.current->hdrMode,frame.width,frame.height,frame.hdrMode,s.replayMode?"replay buffer":"file"));
         s.retire(s.current,s.replayMode?std::wstring{}:L"画面尺寸或 HDR 模式变化，已接着写入新文件");s.current.reset();
     }
     if(!s.current){
@@ -1357,14 +1809,21 @@ bool LiveRecorder::record(ID3D12GraphicsCommandList* list,const Frame& frame){
         segment->vendor=adapterVendor(segment->device.Get());
         segment->nvenc=segment->vendor==0x10DE&&GetEnvironmentVariableW(L"VEYRA_TEST_FORCE_MF_ENCODER",nullptr,0)==0;
         if(frame.hdrMode&&!segment->nvenc)return fail(L"HDR 画面录制需要 NVIDIA 显卡（HEVC 10bit）；请关闭 HDR 输出后再录制");
-        if(frame.width<16||frame.height<16||(frame.width&1)||(frame.height&1))
+        if(frame.width<16||frame.height<16)
             return fail(std::format(L"当前画面尺寸 {}×{} 无法录制",frame.width,frame.height));
-        segment->width=frame.width;segment->height=frame.height;segment->hdrMode=frame.hdrMode;
+        segment->sourceWidth=frame.width;segment->sourceHeight=frame.height;segment->hdrMode=frame.hdrMode;
+        segment->overlays=overlayStack;
+        segment->includeOverlays=s.settings.includeOverlays&&overlayStack!=nullptr;
+        if(!s.replayMode)segment->gameSubHud=s.settings.gameSubHud;
+        // NV12/P010 need even extents. The converter extends the last column or row.
+        segment->width=(frame.width+1u)&~1u;
+        segment->height=(frame.height+1u)&~1u;
         // H.264 hardware encoders stop at 4096 pixels per side.
-        segment->hevc=s.settings.hevc||frame.hdrMode!=0||frame.width>4096||frame.height>4096;
+        segment->hevc=s.settings.hevc||frame.hdrMode!=0||segment->width>4096||segment->height>4096;
         const double hint=s.presentFps.load();
+        segment->cfr=s.settings.cfr;
         segment->fps=s.settings.fpsLimit?s.settings.fpsLimit:uint32_t(std::clamp<long>(std::lround(hint>1?hint:60.0),10,480));
-        segment->bitrateMbps=s.settings.bitrateMbps?s.settings.bitrateMbps:autoBitrateMbps(frame.width,frame.height,segment->fps,segment->hevc);
+        segment->bitrateMbps=s.settings.bitrateMbps?s.settings.bitrateMbps:autoBitrateMbps(segment->width,segment->height,segment->fps,segment->hevc);
         segment->multipass=std::min(s.settings.multipass,2u);segment->psychoAq=s.settings.psychoAq;
         segment->sound=s.settings.audio;
         segment->microphone=s.settings.microphone;
@@ -1384,8 +1843,9 @@ bool LiveRecorder::record(ID3D12GraphicsCommandList* list,const Frame& frame){
         s.current=segment;++s.files;++s.nextNumber;s.audioTrack=segment->audio;
         if(segment->sound)sink::addRecordingAudioSink(segment);
         if(segment->microphone)attachMicrophone(segment,s.settings.microphoneId);
-        veyra::log::info("live-recorder",std::format("{} {} path={} extent={}x{} hdr={} codec={} fps={} bitrateMbps={} encoder={} audio={} microphone={}",
-            s.replayMode?"replay buffer":"file",s.files,segment->name(),segment->width,segment->height,segment->hdrMode,segment->hevc?"HEVC":"H264",segment->fps,segment->bitrateMbps,
+        veyra::log::info("live-recorder",std::format("{} {} path={} extent={}x{} source={}x{} hdr={} codec={} fps={} bitrateMbps={} encoder={} audio={} microphone={}",
+            s.replayMode?"replay buffer":"file",s.files,segment->name(),segment->width,segment->height,segment->sourceWidth,segment->sourceHeight,
+            segment->hdrMode,segment->hevc?"HEVC":"H264",segment->fps,segment->bitrateMbps,
             segment->nvenc?"NVENC":"MediaFoundation",segment->sound,segment->microphone?(segment->microphoneTrack?"track":"mixed"):"off"));
     }
     if(!s.current->capture(list,frame,now))return false;

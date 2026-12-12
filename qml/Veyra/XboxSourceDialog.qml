@@ -8,31 +8,46 @@ DialogLayer {
     objectName: "xbox-dialog"
     key: "xbox"
     glyph: "gamepad"
-    title: qsTr("Xbox 串流")
-    sub: qsTr("串流你自己的 Xbox 主机 · 非官方实验功能 · 增强与调色沿用软件自己的处理链")
+    property bool chooseForCapture: false
+    title: chooseForCapture ? qsTr("Xbox 手柄控制") : qsTr("Xbox 串流")
+    sub: chooseForCapture ? qsTr("选择用于采集卡手柄控制的 Xbox 主机")
+        : qsTr("串流你自己的 Xbox 主机 · 非官方实验功能 · 增强与调色沿用软件自己的处理链")
     dialogWidth: 680
+    // Shown under the header (DialogLayer), always in view.
+    status: xbDialog.st.status || ""
+    statusBusy: xbDialog.st.busy === true
     readonly property var xb: veyra.xbox
     readonly property var st: xb ? xb.state : ({})
     readonly property var list: xb ? xb.consoles : []
-    actions: st.streaming ? [
+    actions: chooseForCapture ? [
+        { label: st.busy ? qsTr("取消操作") : qsTr("返回") },
+        ...(st.signedIn ? [{ label: qsTr("使用此主机"), primary: true, enabled: canStart }] : [])
+    ] : st.streaming ? [
         { label: qsTr("关闭") },
         { label: qsTr("断开"), primary: true }
     ] : !st.signedIn ? [
         { label: st.busy ? qsTr("取消操作") : qsTr("关闭") }
     ] : [
         { label: st.busy ? qsTr("取消操作") : qsTr("关闭") },
-        { label: qsTr("开始串流"), primary: true, icon: "play" }
+        { label: qsTr("开始串流"), primary: true, icon: "play", enabled: canStart }
     ]
+    readonly property bool canStart: !!st.signedIn && !st.busy && (st.selected || "").length > 0
+    foot: st.streaming || st.busy || canStart || !st.signedIn ? "" : qsTr("先选择一台主机")
     onActionTriggered: label => {
         if (label === qsTr("断开")) { veyra.xboxDisconnect(); dialogHost.close(); return }
         if (label === qsTr("取消操作")) { xb.cancel(); return }
+        if (chooseForCapture && label === qsTr("返回")) { dialogHost.open("capture"); return }
         if (label === qsTr("关闭")) { dialogHost.close(); return }
-        if (st.signedIn && !st.busy && (st.selected || "").length > 0) xb.connectStream()
+        if (canStart) {
+            if (chooseForCapture) selectForCapture()
+            else xb.connectStream()
+        }
     }
-    Connections {
-        target: xbDialog
-        function onShownChanged() { if (xbDialog.shown && xbDialog.xb) xbDialog.xb.load() }
+    function selectForCapture() {
+        veyra.xboxControlSet("host", st.selected)
+        dialogHost.open("capture")
     }
+    onOpened: if (xbDialog.xb) xbDialog.xb.load()
     Connections {
         target: xbDialog.xb
         function onStarted() { dialogHost.close(); dialogHost.startXbox() }
@@ -42,6 +57,15 @@ DialogLayer {
         text: qsTr("非官方：使用与 Greenlight 等开源客户端相同的方式连接微软的串流服务，不隶属于微软，微软随时可能改动导致失效。仅限你自己的账号和主机。")
     }
     DialogSection { text: qsTr("账号") }
+    ControllerPanelButton {
+        objectName: "controller-panel-xbox-entry"
+        Layout.alignment: Qt.AlignLeft
+        visible: !!veyra.ps5Input
+        text: qsTr("手柄映射")
+        trailingIcon: "chevronRight"
+        onClicked: dialogHost.openPs5Mapping(true)
+    }
+
     DialogGroup {
         VRow {
             label: xbDialog.st.signedIn ? qsTr("已登录") : qsTr("未登录")
@@ -50,7 +74,8 @@ DialogLayer {
                 spacing: 6
                 VSpinner { visible: xbDialog.st.busy === true; Layout.alignment: Qt.AlignVCenter }
                 VButton { objectName: "xbox-signin"; visible: !xbDialog.st.signedIn; text: qsTr("登录"); primary: true; enabled: !xbDialog.st.busy; onClicked: xbDialog.xb.signIn() }
-                VButton { visible: !!xbDialog.st.signedIn; text: qsTr("退出登录"); ghost: true; enabled: !xbDialog.st.busy; onClicked: xbDialog.xb.signOut() }
+                VButton { visible: !!xbDialog.st.signedIn; text: qsTr("退出登录"); ghost: true; enabled: !xbDialog.st.busy; onClicked: xbDialog.dialogHost.confirm.ask(qsTr("退出 Xbox 账号？"),
+                    qsTr("会删除本机保存的登录信息，以后需要重新用登录码登录。"), qsTr("退出登录"), () => xbDialog.xb.signOut()) }
             }
         }
     }
@@ -109,7 +134,12 @@ DialogLayer {
             HoverHandler { id: consoleHover; cursorShape: Qt.PointingHandCursor }
             TapHandler {
                 onTapped: xbDialog.xb.select(consoleRow.modelData.id)
-                onDoubleTapped: { xbDialog.xb.select(consoleRow.modelData.id); if (!xbDialog.st.busy) xbDialog.xb.connectStream() }
+                onDoubleTapped: {
+                    xbDialog.xb.select(consoleRow.modelData.id)
+                    if (xbDialog.st.busy) return
+                    if (xbDialog.chooseForCapture) xbDialog.selectForCapture()
+                    else xbDialog.xb.connectStream()
+                }
             }
             RowLayout {
                 anchors.fill: parent
@@ -134,15 +164,89 @@ DialogLayer {
             VButton { text: qsTr("刷新"); ghost: true; enabled: !xbDialog.st.busy; onClicked: xbDialog.xb.refresh() }
         }
         VRow {
-            label: qsTr("手柄")
-            hint: qsTr("把电脑手柄当作主机上的手柄")
+            visible: !xbDialog.chooseForCapture
+            label: qsTr("手柄与键鼠输入")
+            hint: qsTr("把电脑手柄和键鼠映射当作主机上的手柄输入")
             VSwitch { objectName: "xbox-gamepad"; checked: xbDialog.st.gamepad !== false; onToggled: checked => xbDialog.xb.set("gamepad", checked) }
         }
+        XboxResolutionRow {
+            visible: !xbDialog.chooseForCapture
+            xboxModel: xbDialog.xb
+        }
         VRow {
+            visible: !xbDialog.chooseForCapture
             label: qsTr("软件视频解码")
             hint: qsTr("兼容选项：画面出现持续花屏时尝试开启，断开后重新连接生效。可能增加 CPU 占用和延迟；超分和补帧仍使用 GPU。")
             VSwitch { objectName: "xbox-software-decode"; checked: xbDialog.st.softwareDecode === true; onToggled: checked => xbDialog.xb.set("softwareDecode", checked) }
         }
+        VRow {
+            visible: !xbDialog.chooseForCapture
+            label: qsTr("D3D11VA 硬件解码")
+            hint: qsTr("部分 Intel 核显花屏时可尝试。关闭软件解码后重新连接生效。")
+            VSwitch {
+                objectName: "xbox-d3d11-decode"
+                enabled: xbDialog.st.softwareDecode !== true
+                checked: enabled && xbDialog.st.d3d11Decode === true
+                onToggled: checked => xbDialog.xb.set("d3d11Decode", checked)
+            }
+        }
+        VRow {
+            visible: !xbDialog.chooseForCapture
+            label: qsTr("传输引擎")
+            hint: qsTr("V1 原版：原生 libdatachannel 收流，延迟略低。V2 增强版：与 XStreaming 相同的 Chromium WebRTC 收流（WebView2），抗丢包/抖动更强、复杂网络更稳。断开后重新连接生效。")
+            hintBelow: true
+            VSelect {
+                objectName: "xbox-transport-engine"
+                implicitWidth: 170
+                title: qsTr("传输引擎")
+                options: [{id:"1",label:qsTr("V1 原版")},{id:"2",label:qsTr("V2 增强版")}]
+                value: xbDialog.st.transportEngine === 2 ? qsTr("V2 增强版") : qsTr("V1 原版")
+                onPicked: id => xbDialog.xb.set("transportEngine", Number(id))
+            }
+        }
+        VRow {
+            visible: !xbDialog.chooseForCapture
+            label: qsTr("码率上限 (Mbps)")
+            hint: qsTr("0 = 由主机决定。建议 15–30；过高可能被主机钳制。")
+            DialogTextField {
+                objectName: "xbox-bitrate"
+                implicitWidth: 110
+                placeholder: "0"
+                text: String(Math.round((xbDialog.st.videoBitrateKbps || 0) / 1000))
+                onEdited: text => xbDialog.xb.set("videoBitrateKbps", Math.max(0, Math.min(40, parseInt(text) || 0)) * 1000)
+            }
+        }
+        VRow {
+            visible: !xbDialog.chooseForCapture
+            label: qsTr("自定义 TURN（可选）")
+            hint: qsTr("格式 turn:主机:端口；复杂 NAT 下的兜底中继。用户名/密码可留空。")
+            DialogTextField {
+                objectName: "xbox-turn-url"
+                implicitWidth: 190
+                placeholder: "turn:host:3478"
+                text: xbDialog.st.turnUrl || ""
+                onEdited: text => xbDialog.xb.set("turnUrl", text)
+            }
+        }
+        VRow {
+            visible: !xbDialog.chooseForCapture && (xbDialog.st.turnUrl || "").length > 0
+            label: qsTr("TURN 用户名")
+            DialogTextField {
+                objectName: "xbox-turn-user"
+                implicitWidth: 150
+                text: xbDialog.st.turnUser || ""
+                onEdited: text => xbDialog.xb.set("turnUser", text)
+            }
+        }
+        VRow {
+            visible: !xbDialog.chooseForCapture && (xbDialog.st.turnUrl || "").length > 0
+            label: qsTr("TURN 密码")
+            DialogTextField {
+                objectName: "xbox-turn-pass"
+                implicitWidth: 150
+                text: xbDialog.st.turnPass || ""
+                onEdited: text => xbDialog.xb.set("turnPass", text)
+            }
+        }
     }
-    DialogNote { objectName: "xbox-status"; visible: (xbDialog.st.status || "").length > 0; text: (xbDialog.st.busy ? qsTr("处理中 · ") : "") + (xbDialog.st.status || "") }
 }

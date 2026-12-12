@@ -65,7 +65,10 @@ if ($Clean -and (Test-Path -LiteralPath $buildDir -PathType Container)) {
 # Local experimental DLSSNR support: enable when the staged official SDK tree
 # exists; the CMake configure itself fail-closes on missing paths.
 $configureExtra = ""
-$sdkRoot = Join-Path $Root "third_party_local\nvidia\DLSS_SDK_310.7.0"
+$sdkRoot = Join-Path $Root "third_party_local\nvidia\DLSS_SDK_310.9.16"
+if (-not (Test-Path -LiteralPath (Join-Path $sdkRoot "include\nvsdk_ngx.h") -PathType Leaf)) {
+    $sdkRoot = Join-Path $Root "third_party_local\nvidia\DLSS_SDK_310.7.0"
+}
 if (Test-Path -LiteralPath (Join-Path $sdkRoot "include\nvsdk_ngx.h") -PathType Leaf) {
     $configureExtra = ' -DVEYRA_ENABLE_EXPERIMENTAL_DLSSNR=ON -DVEYRA_DLSS_SDK_ROOT="{0}"' -f $sdkRoot
 }
@@ -74,7 +77,7 @@ else {
 }
 
 # FFmpeg dependency roots (C:\veyra-deps: the project path contains spaces,
-# which FFmpeg's build refuses; see loop/JOURNAL.md).
+# which FFmpeg's build refuses; see docs/history/loop/JOURNAL.md).
 $ffmpegRoot = if ($FfmpegRoot) { [IO.Path]::GetFullPath($FfmpegRoot) } else { "C:\veyra-deps\installed\x64-windows" }
 if (Test-Path -LiteralPath (Join-Path $ffmpegRoot "include\libavformat\avformat.h") -PathType Leaf) {
     $configureExtra = $configureExtra + (' -DVEYRA_FFMPEG_ROOT="{0}"' -f $ffmpegRoot)
@@ -116,7 +119,7 @@ Set-Content -LiteralPath $batchFile -Value $batchLines -Encoding ASCII
 
 & cmd.exe /c ('"{0}"' -f $batchFile)
 $exitCode = $LASTEXITCODE
-if ($exitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $buildDir 'veyra.exe'))) {
+if ($exitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $buildDir 'veyra_export_probe.exe'))) {
     foreach ($name in @('avcodec-63.dll','avformat-63.dll','avutil-61.dll','swresample-7.dll','swscale-10.dll')) {
         Copy-Item -LiteralPath (Join-Path $ffmpegRoot "bin/$name") -Destination $buildDir
     }

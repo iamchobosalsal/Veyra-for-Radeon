@@ -10,6 +10,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "Keyboard.js" as K
 
 Rectangle {
     id: acc
@@ -92,7 +93,7 @@ Rectangle {
     // starts with buttons or text (NR 层's 复制此层 row) sat on the line itself
     // (field report 2026-10-05).
     readonly property int bodyTopGap: 8
-    implicitHeight: headerHeight + (open ? body.implicitHeight + bodyTopGap + 8 : 0)
+    implicitHeight: headerHeight + (open ? body.implicitHeight + bodyTopGap + body.Layout.bottomMargin : 0)
     radius: 12
     color: Theme.card2
     border.width: 1
@@ -195,6 +196,17 @@ Rectangle {
                 }
             }
 
+            // Keyboard and screen readers: Tab reaches the header, Space/Enter
+            // open or close the card; Narrator reads the title and open state.
+            function toggle() { acc.open = !acc.open; acc.headerClicked() }
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: acc.title
+            Accessible.description: acc.summary
+            Accessible.onPressAction: header.toggle()
+            Keys.onShortcutOverride: event => event.accepted = K.isActivateKey(event)
+            Keys.onPressed: event => K.activate(event, () => header.toggle())
+            VFocusRing { anchors.margins: 1; radius: 9 }
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: point => {
                 for (const tools of [leadingTools, headerTools]) {
@@ -202,7 +214,7 @@ Rectangle {
                     if (tools.visible && p.x >= 0 && p.x <= tools.width
                             && p.y >= 0 && p.y <= tools.height) return
                 }
-                acc.open = !acc.open; acc.headerClicked()
+                header.toggle()
             } }
         }
 

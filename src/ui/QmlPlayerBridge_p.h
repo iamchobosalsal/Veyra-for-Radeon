@@ -2,18 +2,21 @@
 // Private bridge state shared by cohesive implementation modules.
 // Public QML API, ownership, polling and settings contracts remain in QmlPlayerBridge.h.
 #include "veyra/media/FFmpegDeinterlacer.h"
+#include "veyra/remoteplay/GyroToStick.h"
 #include "veyra/ui/QmlPlayerBridge.h"
+#include "StartupFullscreenRequest.h"
+#include "RecordingHudRenderer.h"
+#include "veyra/engine/RecordingHud.h"
 #include "veyra/gfx/PresentSink.h"
 #include "veyra/gfx/NvidiaVrr.h"
+#include "veyra/pipeline/AmdNrProvider.h"
 #include "veyra/media/NetworkInput.h"
 #include "veyra/media/FormatBadgeWindow.h"
 #include "veyra/ngx/DlssgLite.h"
 #include "veyra/RuntimePaths.h"
-#include "veyra/ui/GamePassthrough.h"
 #include <QAbstractNativeEventFilter>
 #include <QGuiApplication>
 #include <QScreen>
-#include <QtGui/qscreen_platform.h>
 #include <shellapi.h>
 #include <QElapsedTimer>
 #include <QScopedValueRollback>
@@ -32,8 +35,6 @@
 #include <QCursor>
 #include <QScreen>
 #include <QWindow>
-#include <QPlatformSurfaceEvent>
-#include <QPointer>
 
 #include <QDateTime>
 #include <QDir>
@@ -49,6 +50,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QPointer>
 #include <QHash>
 #include <QFile>
 #include <QSaveFile>
@@ -81,7 +83,7 @@
 #include "veyra/source/CaptureFrameRate.h"
 #include "veyra/source/MagewellCapture.h"
 #include "CapturePreferenceStore.h"
-#ifdef VEYRA_ENABLE_REMOTEPLAY
+#if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_XBOX)
 // SDL3-static's system libraries (see CMakeLists: kept off the link line).
 #pragma comment(lib, "winmm.lib")
 #pragma comment(lib, "imm32.lib")
@@ -89,15 +91,20 @@
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "dinput8.lib")
 #include "veyra/remoteplay/ControllerInput.h"
+#endif
+#ifdef VEYRA_ENABLE_REMOTEPLAY
 #include "veyra/remoteplay/Discovery.h"
 #include "veyra/remoteplay/ProfileStore.h"
+#include "veyra/ui/PsnService.h"
 #include "veyra/source/RemotePlaySource.h"
 #endif
 #ifdef VEYRA_ENABLE_XBOX
 #include "veyra/ui/XboxModel.h"
 #endif
+#if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_MOONLIGHT) || defined(VEYRA_ENABLE_XBOX)
+#include "veyra/ui/StreamInputCapture.h"
+#endif
 #ifdef VEYRA_ENABLE_MOONLIGHT
-#include "veyra/ui/MoonlightInputCapture.h"
 #include "veyra/ui/MoonlightModel.h"
 #endif
 #include <future>
@@ -113,6 +120,7 @@ namespace Gdiplus { using std::min; using std::max; }
 #pragma comment(lib, "gdiplus.lib")
 // 1.4.4's live status rules (正常 / 补帧调度降档 / 输出未达标 / 输入帧率不足).
 #include "LiveStatusHistory.h"
+#include "GpuAdapterFilter.h"
 // GPU utilization for the performance orb: the Windows "GPU Engine" counters,
 // the same source Task Manager reads.
 #include <pdh.h>
@@ -187,19 +195,45 @@ QVariantMap currentEffectCapabilities(bool refresh=false);
 QString unavailableEffects(const engine::EnhancementSettings& settings);
 QString disableUnavailableEffects(engine::ChainConfiguration& configuration);
 ui::EffectGpu effectGpu();
+const DXGI_ADAPTER_DESC1* engineAdapterDesc();
 
 namespace bridge_detail {
 // WM_DISPLAYCHANGE reaches every top-level window when a display mode, refresh
 // rate or HDR state, or the set of screens, changes: the 可变刷新 state is then
 // read once more (DisplayStateService) instead of on a timer.
-struct DisplayChangeFilter final : QAbstractNativeEventFilter {
+struct DisplayEventFilter final : QAbstractNativeEventFilter {
     bool* changed = nullptr;
     bool nativeEventFilter(const QByteArray& type, void* message, qintptr*) override {
-        if (changed && type == "windows_generic_MSG" && static_cast<const MSG*>(message)->message == WM_DISPLAYCHANGE) *changed = true;
+        if (type != "windows_generic_MSG") return false;
+        const auto* msg = static_cast<const MSG*>(message);
+        if (msg->message == WM_DISPLAYCHANGE && changed) *changed = true;
+        // VideoPresenter keeps (and lets DXGI stretch) its buffers while
+        // these root-window props are set, instead of draining the GPU and calling
+        // ResizeBuffers for every intermediate size of a drag (45-90 ms each). Nothing
+        // set them before, so that deferral never ran outside the geometry test.
+        if (msg->message == WM_ENTERSIZEMOVE) SetPropW(msg->hwnd, L"Veyra.InteractiveMove", reinterpret_cast<HANDLE>(1));
+        if (msg->message == WM_EXITSIZEMOVE) RemovePropW(msg->hwnd, L"Veyra.InteractiveMove");
+        if (msg->message == WM_DPICHANGED)
+            SetPropW(msg->hwnd, L"Veyra.ResizeDeferUntil", reinterpret_cast<HANDLE>(uintptr_t(GetTickCount64() + 150)));
+        if (msg->message == WM_DESTROY) {
+            RemovePropW(msg->hwnd, L"Veyra.InteractiveMove");
+            RemovePropW(msg->hwnd, L"Veyra.ResizeDeferUntil");
+        }
+        // Windows created or shown after monitor capture starts must also be
+        // excluded so the preview and controls never feed back into the source.
+        if (msg->message == WM_SHOWWINDOW && msg->wParam)
+            source::excludeWindowFromScreenCapture(msg->hwnd);
+        if (msg->message == WM_WINDOWPOSCHANGING) {
+            const auto* pos = reinterpret_cast<const WINDOWPOS*>(msg->lParam);
+            if (pos && (pos->flags & SWP_SHOWWINDOW))
+                source::excludeWindowFromScreenCapture(msg->hwnd);
+        }
         return false;
     }
 };
 } // namespace bridge_detail
+
+class ModelAssets;
 
 struct QmlPlayerBridge::Impl {
     // Per-layer on/off before the NR master switch turned them all off.
@@ -208,10 +242,12 @@ struct QmlPlayerBridge::Impl {
     QQmlEngine* qmlEngine = nullptr;
     engine::EngineController& engine;
     PlayerUiFacade facade;
+    QPointer<PlaybackServer> localCaptureServer;
 
-    // Announce the format when a new source first delivers a picture.
+    // Announce the effective format on the first picture and on format changes.
     std::unique_ptr<media::FormatBadgeWindow> formatBadge;
-    uint64_t formatBadgeSession = 0;
+    std::wstring formatBadgeLabel;
+    uint64_t formatBadgeSession = 0, formatBadgeSerial = 0;
 
     // Last published snapshot and the revision it came from. Polling compares
     // revisions, so an unchanged snapshot costs one comparison per tick.
@@ -220,7 +256,12 @@ struct QmlPlayerBridge::Impl {
     bool haveSnapshot = false;
     bool openingSource = false;
     uint64_t openingSessionId = 0;
+    ui::StartupFullscreenRequest startupFullscreen;
     uint64_t vramNoticeSession = 0;   // the session the video-memory warning was shown for
+    uint64_t tearingNoticeSession = 0;
+    // Once-per-session hint that the source looks like an undeclared HLG feed.
+    // Same pattern as tearingNoticeSession above.
+    uint64_t iptvHlgHintSession = 0;
 
     // The chain the UI edits, kept in step with the facade's pending settings.
     engine::EffectChain chain;
@@ -255,8 +296,12 @@ struct QmlPlayerBridge::Impl {
     engine::ChainSession savedSession;
     QTimer* sessionSaveTimer = nullptr;
     // 音量 is a shell preference (2026-11-08); a drag is written once it settles.
-    QTimer* volumeSaveTimer = nullptr;
+    QTimer* prefsSaveTimer = nullptr;
     int selectedNr=-1;
+    std::array<std::optional<engine::NrModelLabSettings>, 2> previousNrLab;
+    std::array<bool, 2> nrLabPreviewUndoCaptured{false, false};
+    int nrPreviewMode=0;
+    uint64_t nrPreviewSession=0, nrPreviewRevision=0;
     int nrIndex() const {
         if(selectedNr>=0&&uint32_t(selectedNr)<chain.nodeCount&&
            chain.nodes[selectedNr].type==engine::EffectType::NrEnhance)return selectedNr;
@@ -329,6 +374,15 @@ struct QmlPlayerBridge::Impl {
     double exportTrimStartSeconds = 0.0;
     double exportTrimEndSeconds = 0.0;
     std::wstring exportPresetName;
+    std::wstring lastAppliedPresetName;
+    // Enhancement hotkeys: a preset or multiplier the engine refused is stepped
+    // past on the next press instead of being retried forever.
+    std::wstring hotkeyFailedPreset, hotkeyFailedAnchor;
+    uint32_t hotkeyFailedMultiplier = 0, hotkeyFailedFrom = 0;
+    QString hotkeyFailedBackend;  // a refused multiplier is only stepped past on the same backend
+    int hotkeyFailedStep = 0;
+    QString lastSourceMemoryKind;
+    bool restoringSourcePreset = false;
     QString initialPageOverride;
     QString currentPage;
     std::wstring captureDevice;
@@ -346,7 +400,7 @@ struct QmlPlayerBridge::Impl {
     std::filesystem::path dataDir;
     PlaylistModel* playlist = nullptr;
     QString playlistPath;
-    uint64_t playlistSession = 0, playlistCompletedSession = 0;
+    uint64_t playlistSession = 0, playlistCompletedSession = 0, networkHistorySession = 0;
     // --- subtitles (ported from the Win32 shell, same semantics) ---
     std::unique_ptr<engine::SubtitleLoader> subLoader;
     // Embedded-subtitle scan of a file on a server (#48): reads only while playback has its own
@@ -367,7 +421,15 @@ struct QmlPlayerBridge::Impl {
     int subBottomInset = 0;
     HWND subOverlay = nullptr;
     bool subOverlayFailed = false;
+    SubtitleRasterizer displaySubtitleRasterizer;
+    SubtitleRasterizer captureSubtitleRasterizer;
+    QUrl cachedGameSubHudSource;
+    bool gameSubHudSourceChecked = false;
+    // Live translation's on-screen text source: what the engine was last told.
+    bool screenTextOn = false;
+    engine::ScreenTextOptions screenTextOptions;
     std::wstring subMedia;
+    std::wstring subSidecarHint;
     std::atomic<bool> subAligning{false}, subAlignReady{false};
     std::atomic<int> subAlignOffset{0};
     std::mutex subAlignMutex;
@@ -379,6 +441,9 @@ struct QmlPlayerBridge::Impl {
     QVariantMap prefs;
     // Live recording state published by the engine (see LiveRecorder.h).
     QVariantMap recordingState;
+    std::shared_ptr<engine::RecordingHud> activeRecordingHudMailbox;
+    std::unique_ptr<RecordingHudRenderer> displayHud;
+    std::unique_ptr<RecordingHudRenderer> recordingHud;
     QVariantMap virtualCameraState;
     uint64_t recordingSaved = 0;   // LiveRecorder's finished-file counter already announced
     QVariantMap replayState;       // the instant replay buffer (#103)
@@ -389,6 +454,7 @@ struct QmlPlayerBridge::Impl {
   QString hdrProfileDisplay;
   // Custom: the title whose curve is currently applied (see syncHdrTitleProfile).
   QString hdrTitleApplied;
+  uint64_t hdrTitleLookupSession=0;
   HMONITOR hdrIdentityMonitor=nullptr;
   QString hdrIdentityKey;
   bool hdrRestoring=false,hdrCoverageObserved=false,hdrMemoryDirty=false;
@@ -415,11 +481,20 @@ struct QmlPlayerBridge::Impl {
     double resumeAt = 0;
     std::vector<sink::RenderEndpoint> audioEndpoints;
     // --- capture connection (P4-e) ---
-    struct CaptureQuery { int kind = 0; std::wstring device,requestedResolution; std::vector<source::CaptureDevice> video, audio; std::vector<source::CaptureFormat> formats;source::CaptureFormatQueryInfo info; };
+    struct CaptureQueryRequest { int kind = 0; std::wstring device; bool startupFullscreen = false; };
+    struct CaptureQuery : CaptureQueryRequest {
+        std::wstring requestedResolution;
+        std::vector<source::CaptureDevice> video, audio;
+        std::vector<source::CaptureFormat> formats;
+        source::CaptureFormatQueryInfo info;
+        bool virtualAudioInstalled = false;
+    };
     std::future<CaptureQuery> captureQuery;
-    std::optional<std::pair<int,std::wstring>> captureNextQuery;
-    bool captureBusy = false, captureListed = false, captureResumePending = false;
+    std::optional<CaptureQueryRequest> captureNextQuery;
+    bool captureBusy = false, captureListed = false;
     bool captureDriverSettingsOpen = false;
+    bool captureQueryTimedOut = false;
+    std::chrono::steady_clock::time_point captureQueryStarted{};
     std::wstring captureDriverFormatKey;
     int captureQueryKind = 0;   // 0 device list, 1 formats, 2 formats then connect (continue)
     std::vector<source::CaptureDevice> captureVideo, captureAudio;
@@ -447,7 +522,16 @@ struct QmlPlayerBridge::Impl {
     // notify with every engine snapshot, so each 60 Hz tick re-read the manifest and
     // rebuilt the page's 49 rows (audit 2026-10-15 B5).
     QVariantList componentList; bool componentListRead = false;
+    ModelAssets* anrInstaller = nullptr; // QObject child of the bridge.
+    bool anrInstallCancelled = false;
+    ModelAssets* rifeInstaller = nullptr; // QObject child of the bridge.
+    bool rifeInstallCancelled = false;
+    bool gameSubGpuPriorityCap = false;
     bool liveCompanionCap = false;   // updateLiveCompanionCompat
+    // O1 (deep-perf 2026-11-30): 直播 / OBS 兼容. obsRunning from the periodic process scan;
+    // obsCompatCap while it is in effect; the GPU priority cap is the OR with the Douyin rule.
+    bool obsRunning = false, obsCompatCap = false, coRunningCapApplied = false, obsJudderHintShown = false;
+    unsigned obsJudderSamples = 0;
     int captureHiddenRates = 0;   // set with captureRateCache
     template <class Build> const QVariantList& captureList(CaptureListCache& cache, const std::wstring& a, const std::wstring& b, Build&& build) {
         const QString language = i18n::current();
@@ -461,6 +545,7 @@ struct QmlPlayerBridge::Impl {
     std::wstring captureResolutionChoice, captureRateChoice;
     std::wstring captureRequestedResolution;
     int captureAudioChoice = source::kCaptureAudioDisabled;
+    unsigned captureAudioChannels = 0;
     bool captureVirtualAudioInstalled = false;
     VirtualCaptureAudioSetup* captureVirtualAudioSetup = nullptr;
     bool captureAudioMissing = false;
@@ -470,15 +555,36 @@ struct QmlPlayerBridge::Impl {
     ui::CapturePreferences capturePrefs;
     // --- PS5 Remote Play ---
     QVariantMap ps5Form;
+    // The pairing ps5Form was loaded from. ps5Load() runs on every dialog and
+    // section open; it rebuilds the form only when the pairing changed, so
+    // edits not yet saved by a connect are kept.
+    std::optional<std::wstring> ps5FormProfile;
     QString ps5Status;
     std::wstring ps5Profile;                 // file name inside profileDirectory()
+    int ps5OpenGen = -1;                     // owns only this deferred/opening source
     QVariantList ps5ProfileList;
     bool ps5Watching = false;
-    struct Ps5Outcome { std::wstring message; std::vector<std::pair<std::string, std::string>> hosts; std::wstring savedPath; bool refreshProfiles = false; };
+    bool ps5MicMuted = false;
+    remoteplay::SessionInbox::LoginPinPrompt ps5Prompt,ps5ControlPrompt;
+    bool ps5PromptControlOnly=false;
+    QVariantMap ps5LastEndStatus;
+    QString ps5EndNoticed;
+    uint64_t ps5ControlPinCanceledSession = 0;
+    struct Ps5Outcome {
+        std::wstring message;
+        std::vector<std::pair<std::string, std::string>> hosts;
+        std::wstring savedPath;
+        bool refreshProfiles = false;
+        bool readyToConnect = false;
+    };
     std::mutex ps5Mutex;
     Ps5Outcome ps5Outcome;
     std::atomic<bool> ps5Done{false};
     bool ps5Busy = false;
+#ifdef VEYRA_ENABLE_REMOTEPLAY
+    std::function<void()> ps5OpenAfterDiscovery;
+    std::atomic<bool> ps5WakePending{false};
+#endif
     QTimer* controllerTimer = nullptr;
     // PS5 手柄控制 (capture card dialog).
     QTimer* ps5ControlTimer = nullptr;
@@ -488,7 +594,75 @@ struct QmlPlayerBridge::Impl {
     int ps5ControlTicks = 0;
     bool ps5ControlNoPair = false;           // switched on without a pairing; cleared once pairings exist
 #ifdef VEYRA_ENABLE_REMOTEPLAY
+    std::unique_ptr<PsnService> psn;
+#endif
+#if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_XBOX)
     remoteplay::ControllerInput controller;
+    remoteplay::GyroToStick gyroToStick;
+    bool gyroToStickSynced = false;
+    int l2AutoCalStage = 0; // 0=idle, 1=waiting L2, 2=sampling stationary noise under L2
+    int l2AutoCalSamples = 0;
+    double l2AutoCalPeakNoise = 0.0;
+    QString l2AutoCalStatus;
+    void syncGyroToStick() {
+        remoteplay::GyroToStick::Config cfg;
+        cfg.mode = prefs.value(QStringLiteral("ps5GyroAimMode"), 0).toInt();
+        cfg.sensitivityX = prefs.value(QStringLiteral("ps5GyroAimSensX"), 1.5).toDouble();
+        cfg.sensitivityY = prefs.value(QStringLiteral("ps5GyroAimSensY"), 1.8).toDouble();
+        cfg.gameDeadzone = prefs.value(QStringLiteral("ps5GyroAimDeadzone"), 0.12).toDouble();
+        cfg.gameCurve = prefs.value(QStringLiteral("ps5GyroAimCurve"), 1.0).toDouble();
+        cfg.tightening = prefs.value(QStringLiteral("ps5GyroAimTightening"), 0.0).toDouble();
+        cfg.invertY = prefBool("ps5GyroAimInvertY", false);
+        cfg.playerSpace = prefBool("ps5GyroAimPlayerSpace", true);
+        gyroToStick.setConfig(cfg);
+        gyroToStickSynced = true;
+#ifdef VEYRA_ENABLE_REMOTEPLAY
+        const remoteplay::AimCurve curve = streamInput ? streamInput->measuredAimCurve() : remoteplay::AimCurve{};
+        engine.setRemotePlayGyroToStick(gyroToStick.config(), curve);
+#endif
+    }
+    bool pollGyroCalibration(const remoteplay::ControllerState& state) {
+        if (!gyroToStickSynced) syncGyroToStick();
+        if (l2AutoCalStage <= 0) return false;
+        const QString prevStatus = l2AutoCalStatus;
+        const bool l2Held = state.l2 >= 25;
+        const bool stickMoved = std::hypot(double(state.rightX) / 32767.0, double(state.rightY) / 32767.0) > 0.25;
+        if (stickMoved) {
+            l2AutoCalStage = 0;
+            l2AutoCalStatus = QmlPlayerBridge::tr("检测到右摇杆移动，已取消自动校准。");
+        } else if (l2AutoCalStage == 1) {
+            if (l2Held) {
+                controller.calibrate();
+                l2AutoCalStage = 2;
+                l2AutoCalSamples = 0;
+                l2AutoCalPeakNoise = 0.0;
+                l2AutoCalStatus = QmlPlayerBridge::tr("正在按住 L2 采集零偏与静止抖动，请稳住手柄 1.5 秒…");
+            }
+        } else if (l2AutoCalStage == 2) {
+            if (!l2Held) {
+                l2AutoCalStage = 0;
+                l2AutoCalStatus = QmlPlayerBridge::tr("已松开 L2，自动校准已取消。");
+            } else if (state.motionValid) {
+                const double spd = std::hypot(double(state.gyro[0]), double(state.gyro[1]));
+                if (spd < 0.10) {
+                    l2AutoCalPeakNoise = std::max(l2AutoCalPeakNoise, spd);
+                    ++l2AutoCalSamples;
+                }
+                if (l2AutoCalSamples >= 300) { // ~1.2s at 4ms
+                    const double bestTight = std::clamp(std::round(l2AutoCalPeakNoise * 1.05 * 500.0) / 500.0, 0.0, 0.015);
+                    prefs[QStringLiteral("ps5GyroAimTightening")] = bestTight;
+                    const double sx = prefs.value(QStringLiteral("ps5GyroAimSensX"), 1.5).toDouble();
+                    const double sy = prefs.value(QStringLiteral("ps5GyroAimSensY"), 1.8).toDouble();
+                    if (sy < sx * 1.15) prefs[QStringLiteral("ps5GyroAimSensY")] = std::round(sx * 1.2 * 20.0) / 20.0;
+                    syncGyroToStick();
+                    savePrefs();
+                    l2AutoCalStage = 0;
+                    l2AutoCalStatus = QmlPlayerBridge::tr("L2 体感自动校准完成 · 零偏已扣 · 防手抖 %1").arg(bestTight, 0, 'f', 3);
+                }
+            }
+        }
+        return l2AutoCalStatus != prevStatus;
+    }
     // One SDL pad reader shared by PS5 stream, PS5 手柄控制, PC and Xbox streaming.
     // Each user acquires it and only the last release stops it, so the timer of a
     // source that just ended never cuts off the pad the next source started using.
@@ -497,16 +671,28 @@ struct QmlPlayerBridge::Impl {
     bool acquirePad(unsigned user) {
         const bool ok = controller.start(); // no-op once initialized
         padUsers |= user;
-        controller.setFollowLastPressed((padUsers & PadPs5Control) != 0);
+        controller.setFollowLastPressed((padUsers & (PadPs5Control | PadXbox)) != 0);
         return ok;
     }
     void releasePad(unsigned user) {
         padUsers &= ~user;
         if (!padUsers) controller.stop();
-        else controller.setFollowLastPressed((padUsers & PadPs5Control) != 0);
+        else controller.setFollowLastPressed((padUsers & (PadPs5Control | PadXbox)) != 0);
     }
 #endif
     std::jthread ps5Worker;                  // last: joined before what it touches
+    void startPs5Worker(auto work) {
+        if (ps5Worker.joinable()) ps5Worker.join();
+        ps5Busy = true;
+        ps5Done = false;
+        ps5Worker = std::jthread([this, fn = std::move(work)](std::stop_token stop) mutable {
+            Ps5Outcome result;
+            try { result = fn(stop); }
+            catch (...) { result.message = L"操作失败；请检查网络、输入和可用磁盘空间。"; }
+            { std::lock_guard lock(ps5Mutex); ps5Outcome = std::move(result); }
+            ps5Done = true;
+        });
+    }
     // --- screen capture ---
     std::vector<source::ScreenCaptureTarget> screenList;
     bool screenFillActive = false;
@@ -519,10 +705,11 @@ struct QmlPlayerBridge::Impl {
     uint64_t imageSession = 0;
     enum class ImagePhase { Idle, Opening, Saving } imagePhase = ImagePhase::Idle;
     sink::ActiveRenderEndpoint audioActive;
+    sink::HdmiBitstreamState hdmiState;
     int audioPollTicks = 0;
     // --- protection drawing (#8) ---
     QString protDraw;                         // "" | rect | ellipse
-    bool protExclusion=false;
+    bool protHud=false;
     HWND protOverlay = nullptr;
     int exclusionSelected = -1;
     bool exclusionDragging = false;
@@ -532,21 +719,53 @@ struct QmlPlayerBridge::Impl {
     // --- performance orbs / status light (#13) ---
     ui::live_status::DashboardHistory history;
     int historyTicks = 0;
-    QString runStatus, runLevel, runDetail;
+    int playbackTickCounter = 0;
+    double lastPublishedPosition = -1.0;
+    double lastPublishedSpeed = -1.0;
+    uint64_t telemetryGeneration = 0;
+    mutable uint64_t stageTimingsGen = ~0ull, cpuTimingsGen = ~0ull, nodeTimingsGen = ~0ull;
+    mutable QString stageTimingsLang, cpuTimingsLang, nodeTimingsLang;
+    mutable QVariantList cachedStageTimings, cachedCpuTimings;
+    mutable QVariantMap cachedNodeTimings;
+    bool hasLastRecording = false;
+    bool lastRecActive = false, lastRecFailed = false, lastRecFinishing = false, lastRecAudio = false, lastRecMic = false;
+    uint64_t lastRecFrames = 0, lastRecDropped = 0, lastRecSaved = 0;
+    int lastRecFiles = 0, lastRecQuarterSec = -1;
+    std::wstring lastRecPath, lastRecError, lastRecNote, lastRecEncoder;
+    bool hasLastVirtualCam = false;
+    bool lastVcActive = false, lastVcInstalled = false, lastVcFailed = false, lastVcSysInstalled = false, lastVcInstalling = false, lastVcOutdated = false;
+    uint32_t lastVcW = 0, lastVcH = 0, lastVcFpsLim = 0, lastVcProcW = 0, lastVcProcH = 0;
+    double lastVcConsFps = -1, lastVcPresFps = -1;
+    uint64_t lastVcFrames = 0, lastVcDropped = 0;
+    std::wstring lastVcError, lastVcSetupError;
+    bool hasLastReplay = false;
+    bool lastRpActive = false, lastRpMemLim = false, lastRpSaving = false, lastRpFailed = false, lastRpAudio = false, lastRpMic = false;
+    int lastRpSecs = -1, lastRpMb = -1;
+    uint64_t lastRpSaved = 0;
+    std::wstring lastRpErr, lastRpPath, lastRpEnc, lastRpMicErr;
+    std::atomic<bool> overlayScanRunning{false};
+    QString runStatus, runLevel, runDetail, runAction, runHint;
     QStringList runOptions;
     double effectiveOutputFps=-1;
     // FG output hint for the 倍率 row; 可变刷新 level (gfx::vrrLevel) of the
     // presenting monitor, or of the main window's monitor while idle.
     QString fgDisplayHint;
+    QString fgEffectiveBadge;
+    QString fgEffectiveDetail;
     int vrrState=0;
     // The shown monitor's Windows HDR (-1 unknown) and refresh rate.
     int displayHdr=-1;double displayRefreshHz=0;
+    bool reportedRifeHdrRestriction=false;
     // 刷新显示器状态: the display generation it asked for, until the shown monitor
     // answers (displayChecking also covers any query in flight).
     bool displayChecking=false,displayRecheckPending=false,displayChanged=false;
     uint64_t displayRecheckGeneration=0;
     std::chrono::steady_clock::time_point displayRecheckSince{};
-    DisplayChangeFilter displayChangeFilter;
+    bool autoHdrManaged=false,autoHdrLastSignal=false;
+    HMONITOR autoHdrMonitor=nullptr;
+    std::optional<bool> autoHdrSavedState,autoHdrPendingWant;
+    std::chrono::steady_clock::time_point autoHdrPendingSince{},autoHdrCooldownUntil{};
+    DisplayEventFilter displayEventFilter;
     std::atomic<double> gpuUtil{-1.0};
     // Hardware adapters in Windows' high-performance order (discrete first). The
     // sampler only counts engines of the adapter whose LUID is in gpuMonitorLuid
@@ -573,40 +792,50 @@ struct QmlPlayerBridge::Impl {
         }
         return found;
     }
-    void enumerateGpuAdapters() {
-        const auto measured = gpuEngineLuids();
+    // LUIDs with "GPU Engine" counter instances, from the GPU sampler thread's first
+    // counter read (Status.cpp). Empty until then: the startup list is provisional.
+    std::set<uint64_t> gpuEngineLuidSet;
+    // Returns true when the listed adapters changed.
+    bool enumerateGpuAdapters() {
+        // No synchronous PdhEnumObjectItemsW("GPU Engine") on the GUI thread at startup
+        // (150-600 ms). The shadow adapter of a virtual display driver repeats the real
+        // GPU's name, ids and memory, so only the engine-counter LUIDs can tell them apart
+        // (563e18a3); they arrive from the sampler thread and the list is rebuilt then
+        // (2.2.3 stabilisation P1, B6). See GpuAdapterFilter.h.
         Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
-        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return;
+        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return false;
+        std::vector<ui::gpu_adapters::Candidate> all;
+        std::vector<QString> names;
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
         for (UINT i = 0; SUCCEEDED(factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(adapter.ReleaseAndGetAddressOf()))); ++i) {
             DXGI_ADAPTER_DESC1 d{};
             if (FAILED(adapter->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || d.VendorId == 0x1414) continue;
-            const uint64_t luid = uint64_t(uint32_t(d.AdapterLuid.HighPart)) << 32 | d.AdapterLuid.LowPart;
-            if (!measured.empty() && !measured.count(luid)) {
-                veyra::log::info("perf", std::format("gpu adapter skipped (no engine counters) luid={:08X}:{:08X} {}", uint32_t(luid >> 32), uint32_t(luid),
-                    QString::fromWCharArray(d.Description).toStdString()));
-                continue;
-            }
-            // LUIDs change at every boot, so the saved choice is vendor:device:subsystem,
-            // with an ordinal for two identical cards.
-            QString id = QStringLiteral("%1:%2:%3").arg(d.VendorId, 4, 16, QLatin1Char('0')).arg(d.DeviceId, 4, 16, QLatin1Char('0')).arg(d.SubSysId, 8, 16, QLatin1Char('0'));
-            int same = 0;
-            for (const auto& a : gpuAdapters) if (a.id.section('#', 0, 0) == id) ++same;
-            if (same) id += QStringLiteral("#%1").arg(same);
-            gpuAdapters.push_back({id, QString::fromWCharArray(d.Description).trimmed(), uint32_t(d.AdapterLuid.HighPart), d.AdapterLuid.LowPart});
-            veyra::log::info("perf", std::format("gpu adapter {} id={} luid={:08X}:{:08X} dedicatedMiB={}", gpuAdapters.size() - 1,
-                id.toStdString(), uint32_t(d.AdapterLuid.HighPart), d.AdapterLuid.LowPart, d.DedicatedVideoMemory >> 20));
+            all.push_back({d.VendorId, d.DeviceId, d.SubSysId, uint64_t(uint32_t(d.AdapterLuid.HighPart)) << 32 | d.AdapterLuid.LowPart, uint64_t(d.DedicatedVideoMemory)});
+            names.push_back(QString::fromWCharArray(d.Description).trimmed());
         }
+        const auto listed = ui::gpu_adapters::filter(all, gpuEngineLuidSet);
+        std::vector<GpuAdapter> next;
+        for (const auto& l : listed) {
+            const auto& c = all[l.index];
+            next.push_back({QString::fromStdString(l.id), names[l.index], uint32_t(c.luid >> 32), uint32_t(c.luid)});
+        }
+        for (size_t i = 0; i < all.size(); ++i)
+            if (std::none_of(listed.begin(), listed.end(), [i](const auto& l) { return l.index == i; }))
+                veyra::log::info("perf", std::format("gpu adapter skipped ({}) luid={:08X}:{:08X} {}",
+                    gpuEngineLuidSet.empty() ? "software or virtual, no memory" : "no engine counters",
+                    uint32_t(all[i].luid >> 32), uint32_t(all[i].luid), names[i].toStdString()));
+        const bool changed = next.size() != gpuAdapters.size() ||
+            !std::equal(next.begin(), next.end(), gpuAdapters.begin(), [](const GpuAdapter& x, const GpuAdapter& y) {
+                return x.id == y.id && x.luidHigh == y.luidHigh && x.luidLow == y.luidLow;
+            });
+        gpuAdapters = std::move(next);
+        if (changed)
+            for (size_t i = 0; i < gpuAdapters.size(); ++i)
+                veyra::log::info("perf", std::format("gpu adapter {} id={} luid={:08X}:{:08X} dedicatedMiB={} engineCounters={}", i,
+                    gpuAdapters[i].id.toStdString(), gpuAdapters[i].luidHigh, gpuAdapters[i].luidLow,
+                    all[listed[i].index].dedicatedBytes >> 20, gpuEngineLuidSet.empty() ? "pending" : "yes"));
+        return changed;
     }
-    // 游戏模式: the native side, the capture it belongs to and what the UI reported.
-    ui::GamePassthrough game;
-    std::wstring gameModeUri;          // the screen URI startScreenCapture opened in game mode
-    uint64_t gameModeSessionId = 0;    // its engine session once the open ran
-    bool gameModeLive = false, gamePanelOpen = false, gameRefused = false;
-    bool gameModeShown = false, passthroughShown = false, gameInputShown = false;
-    QRectF gameVideoRect;
-    QPointer<QWindow> gameWindow;
-    HMONITOR gameMonitor = nullptr;
     // The monitored GPU also computes when 设置 -> "同时用这块显卡运算" is on
     // and a specific GPU (not 自动) is chosen; otherwise the default order.
     QString computeGpuName;
@@ -632,14 +861,17 @@ struct QmlPlayerBridge::Impl {
             chosen ? chosen->name.toStdString() : "all adapters"));
     }
     double gpuPublished = -2.0;
+    bool gpuOverloadNoticed = false;         // last seen GpuPriorityStatus::overloadCapped
     double rateRatio = -1.0;
     std::deque<double> frameTimes;           // frame interval ms, newest last
     // --- design gap: presentation, compare, aspect ---
     engine::PresentationSettings presentation;
     int compareMode = 0;
+    int lastCompareMode = 1;  // the compare hotkey turns this view back on
     bool compareBase = false;
     double compareSplit = 0.5;
     int aspectMode = 0, aspectApplied = 0;
+    int adaptivePreservation = 87, adaptiveZoom = 0;
     uint64_t aspectSession = 0;
     std::jthread gpuSampler;                 // joined before gpuUtil goes away
     std::filesystem::path prefsFile() const { return dataDir / L"qml-preferences.v1.json"; }
@@ -662,6 +894,10 @@ struct QmlPlayerBridge::Impl {
             return;
         }
         prefs = doc.object().toVariantMap();
+        // Windows device interface paths are case-insensitive. A temporarily
+        // disconnected target remains saved for the next time it is present.
+        const auto target = prefs.find(QStringLiteral("fullscreenDisplay"));
+        if (target != prefs.end()) target.value() = target->toString().trimmed().toCaseFolded();
     }
     bool savePrefs() {
         if (prefsUnreadable) return false;
@@ -678,14 +914,19 @@ struct QmlPlayerBridge::Impl {
         return file.commit();
     }
     int prefInt(const char* key, int fallback) const { return prefs.contains(key) ? prefs.value(key).toInt() : fallback; }
+    GameSubAppearance gameSubAppearance() const {
+        return {std::clamp(prefInt("gameSubSize", 1), 0, 2),
+                static_cast<GameSubPosition>(std::clamp(prefInt("gameSubPosition", 0), 0, 2))};
+    }
     bool prefBool(const char* key, bool fallback) const { return prefs.contains(key) ? prefs.value(key).toBool() : fallback; }
     QString prefString(const char* key) const { return prefs.value(key).toString(); }
     void restoreCaptureForm() {
         captureFps=capturePrefs.requestedFps;
         captureColor=capturePrefs.colorForDevice(captureDevice);
         captureAudioChoice=source::kCaptureAudioDisabled;
+        captureAudioChannels=capturePrefs.audioChannels;
         captureAudioMissing=false;
-        if(capturePrefs.audioMode==source::kCaptureAudioFromVideoDevice)captureAudioChoice=source::kCaptureAudioFromVideoDevice;
+        if(source::captureAudioIsEmbedded(capturePrefs.audioMode))captureAudioChoice=capturePrefs.audioMode;
         else if(!capturePrefs.audioPath.empty()){
             captureAudioMissing=true;
             for(size_t k=0;k<captureAudio.size();++k)
@@ -715,6 +956,7 @@ struct QmlPlayerBridge::Impl {
             const auto* audio=captureAudioChoice>=0&&size_t(captureAudioChoice)<captureAudio.size()?&captureAudio[size_t(captureAudioChoice)]:nullptr;
             capturePrefs.audioPath=audio?audio->path:std::wstring{};
             capturePrefs.audioMode=audio?audio->audioMode():captureAudioChoice;
+            capturePrefs.audioChannels=captureAudioChannels;
         }
         if(ui::CapturePreferenceStore(dataDir).save(capturePrefs))return true;
         veyra::log::error("capture-ui","capture settings could not be saved");return false;
@@ -754,27 +996,32 @@ struct QmlPlayerBridge::Impl {
             QFile file(QString::fromStdWString(anchorsFile.wstring()));
             if (file.open(QIODevice::ReadOnly)) anchors = QJsonDocument::fromJson(file.readAll()).object().toVariantMap();
         }
-        // Same high-performance DXGI ordering as the engine. This only seeds a
-        // fresh session; loading saved settings below preserves manual choices.
-        gfx::ComPtr<IDXGIFactory6> factory;
-        if(SUCCEEDED(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)))) {
-            gfx::ComPtr<IDXGIAdapter1> adapter;
-            for(UINT i=0;SUCCEEDED(factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,IID_PPV_ARGS(&adapter)));++i) {
-                DXGI_ADAPTER_DESC1 desc{};
-                if(FAILED(adapter->GetDesc1(&desc))||(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))continue;
-                auto initial=facade.pendingSettings();
-                initial.nrRuntime=desc.VendorId==0x1002?engine::NrRuntime::LmxxfAmd:engine::NrRuntime::Ampere;
-                if(desc.VendorId==0x1002||desc.VendorId==0x8086){
-                    initial.opticalFlowBackend=engine::OpticalFlowBackend::AmdFidelityFx;
-                    initial.videoSrQuality=engine::kVideoSrFsr;
-                }
-                // RX 9000 starts on FSR 4 ML (the same name rule as its menu gate, effectGpu()).
-                initial.frameGenerationBackend=engine::defaultFrameGenerationBackend(desc.VendorId,
-                    QString::fromWCharArray(desc.Description).contains(QStringLiteral("RX 90"),Qt::CaseInsensitive));
-                facade.setPending(initial);
-                veyra::log::info("nr-default",std::format("adapter={} selected={}",utf8Of(std::wstring(desc.Description)).toStdString(),engine::nrRuntimeName(initial.nrRuntime)));
-                break;
+        // Seed a fresh session for the adapter the engine will open (the user's
+        // compute GPU when chosen, else DXGI high-performance order). Loading
+        // saved settings below preserves manual choices.
+        if(const auto* adapterDesc=engineAdapterDesc()) {
+            const DXGI_ADAPTER_DESC1& desc=*adapterDesc;
+            auto initial=facade.pendingSettings();
+            initial.nrRuntime=desc.VendorId==0x1002?engine::NrRuntime::LmxxfAmd:engine::NrRuntime::Ampere;
+            if(desc.VendorId==0x1002||desc.VendorId==0x8086){
+                initial.opticalFlowBackend=engine::OpticalFlowBackend::AmdFidelityFx;
+                initial.videoSrQuality=engine::kVideoSrFsr;
             }
+            // AMD NR (lmxxf) starts NR -> SR. The network then sees the
+            // native capture frame instead of an SR result reduced back to its 1080p
+            // budget, and the residual needs no bilateral upsample (tested better on
+            // RX 9070 XT + PS5 capture). Preview only; export keeps SR -> NR.
+            if(initial.nrRuntime==engine::NrRuntime::LmxxfAmd){
+                initial.lowLatency=true;
+                for(uint32_t i=0;i<initial.nrLayerCount&&i<initial.nrLayers.size();++i)
+                    initial.nrLayers[i].lowLatencyPairing=true;
+            }
+            // RX 9000 / RDNA4 starts on FSR 4 ML (the same rule as its menu gate, effectGpu()).
+            initial.frameGenerationBackend=engine::defaultFrameGenerationBackend(desc.VendorId,
+                pipeline::isAmdRdna4(desc.VendorId,desc.DeviceId,desc.Description));
+            facade.setPending(initial);
+            veyra::log::info("nr-default",std::format("adapter={} deviceId=0x{:04X} selected={}",utf8Of(std::wstring(desc.Description)).toStdString(),
+                desc.DeviceId,engine::nrRuntimeName(initial.nrRuntime)));
         }
         chain = engine::toChain(facade.pendingSettings());
         acceptedChain = chain;
@@ -808,8 +1055,13 @@ struct QmlPlayerBridge::Impl {
             engine::PresetLibrary::apply(*preset, settings);
         }
         settings.exportBitrateMbps = exportBitrateMbps;
+        const bool deblur = engine::deblurVideoSr(settings.videoSrQuality);
+        if(deblur){
+            settings.dualSrEnabled=false;
+            settings.srOutput=exportResolutionIndex>0?pipeline::SrOutput::Target:pipeline::SrOutput::Source;
+        }
         if (exportResolutionIndex >= 0) {
-            settings.sr = exportResolutionIndex != 0;
+            settings.sr = exportResolutionIndex != 0 || (deblur && settings.sr);
             if (settings.sr) {
                 switch (exportResolutionIndex) {
                 case 1: settings.srTarget = pipeline::SrTarget::Qhd; break;
@@ -844,6 +1096,7 @@ struct QmlPlayerBridge::Impl {
 
     engine::ChainSession currentSession() const {
         auto current = session;
+        current.originalHalfRate = facade.pendingSettings().content == engine::ContentRate::Capture60To30Original;
         current.active = chain.mode;
         current.initialized[size_t(chain.mode)] = true;
         current.configurations[size_t(chain.mode)] = engine::ChainConfiguration::capture(
@@ -870,12 +1123,47 @@ struct QmlPlayerBridge::Impl {
         return true;
     }
 
-    bool poll() {
+    bool poll(bool& enterStartupFullscreen) {
         const auto before=facade.pendingSettings();
         auto frame = facade.poll();
+        // Read the live presentation counter even when the facade coalesces
+        // this snapshot for the UI. A decoded frame is not necessarily drawn.
+        if (startupFullscreen.hasSession()) {
+            const auto& s = frame.snapshot;
+            const auto& flow = s.metrics.flow;
+            using T = engine::TransportState;
+            const bool terminal = s.failed || s.image || s.transport == T::Empty || s.transport == T::Failed ||
+                s.transport == T::Stopping || s.transport == T::Ended;
+            const auto presentedSession = flow.counters.realPresented ? flow.latest.sessionId : 0;
+            enterStartupFullscreen = startupFullscreen.take(s.sessionId, terminal,
+                s.running && s.transport == T::Playing, presentedSession);
+        }
         const auto restored=facade.pendingSettings();
-        const bool fgRollback=before.frameGenerationBackend!=restored.frameGenerationBackend||before.multiplier!=restored.multiplier||before.vfgQuality!=restored.vfgQuality;
+        const bool fgRollback=before.frameGenerationBackend!=restored.frameGenerationBackend||before.multiplier!=restored.multiplier||before.vfgQuality!=restored.vfgQuality||before.vfgAutoRegulate!=restored.vfgAutoRegulate||
+            before.fgSmooth!=restored.fgSmooth||before.vfgPerfOptimized!=restored.vfgPerfOptimized||before.amdVfgFlowResolution!=restored.amdVfgFlowResolution;
         const bool nrRollback=before.nrRuntime!=restored.nrRuntime;
+        const bool nrLabRollback=before.nrModelLab!=restored.nrModelLab;
+        const bool srRollback=before.videoSrQuality!=restored.videoSrQuality||before.dualSrQuality!=restored.dualSrQuality;
+        bool nrEnableRollback=before.nr!=restored.nr;
+        for(uint32_t i=0;i<restored.nrLayerCount&&i<restored.nrLayers.size();++i)
+            nrEnableRollback|=before.nrLayers[i].enabled!=restored.nrLayers[i].enabled;
+        const bool srEnableRollback=before.sr!=restored.sr;
+        if(nrEnableRollback||srEnableRollback){
+            for(auto* c:{&chain,&acceptedChain}){
+                uint32_t nrIndex=0;
+                for(uint32_t i=0;i<c->nodeCount;++i){
+                    auto& node=c->nodes[i];
+                    if(node.type==engine::EffectType::NrEnhance&&nrEnableRollback){
+                        if(restored.nrLayerCount==0&&nrIndex==0)node.enabled=restored.nr;
+                        else if(nrIndex<restored.nrLayerCount)node.enabled=restored.nrLayers[nrIndex].enabled;
+                        ++nrIndex;
+                    }
+                    if(node.type==engine::EffectType::SuperResolution&&srEnableRollback)node.enabled=restored.sr;
+                }
+            }
+        }
+        if (nrLabRollback && draftGlobals.nrModelLab == before.nrModelLab)
+            draftGlobals.nrModelLab=restored.nrModelLab;
         if(nrRollback) {
             for(auto* c:{&chain,&acceptedChain})for(uint32_t i=0;i<c->nodeCount;++i)
                 if(c->nodes[i].type==engine::EffectType::NrEnhance)c->nodes[i].nr.runtime=restored.nrRuntime;
@@ -889,9 +1177,32 @@ struct QmlPlayerBridge::Impl {
             restoreFg(chain);restoreFg(acceptedChain);
             if(draftGlobals.fgBackend==before.frameGenerationBackend)draftGlobals.fgBackend=restored.frameGenerationBackend;
             if(draftGlobals.vfgQuality==before.vfgQuality)draftGlobals.vfgQuality=restored.vfgQuality;
-            options=engine::PlayerOptions::from(restored,engine::runtimeOrder(acceptedChain));
+            if(draftGlobals.vfgPerfOptimized==before.vfgPerfOptimized)draftGlobals.vfgPerfOptimized=restored.vfgPerfOptimized;
+            if(draftGlobals.amdVfgFlowResolution==before.amdVfgFlowResolution)
+                draftGlobals.amdVfgFlowResolution=restored.amdVfgFlowResolution;
+            if(before.vfgAutoRegulate!=restored.vfgAutoRegulate){
+                prefs[QStringLiteral("vfgAutoRegulate")]=restored.vfgAutoRegulate;
+                if(!savePrefs())veyra::log::warn("ui-prefs","rolled-back VFG auto regulation not saved");
+            }
+            if(before.fgSmooth!=restored.fgSmooth){
+                prefs[QStringLiteral("fgSmooth")]=restored.fgSmooth;
+                if(!savePrefs())veyra::log::warn("ui-prefs","rolled-back FG smooth not saved");
+            }
+            if(before.vfgPerfOptimized!=restored.vfgPerfOptimized){
+                prefs[QStringLiteral("vfgPerfOptimized")]=restored.vfgPerfOptimized;
+                if(!savePrefs())veyra::log::warn("ui-prefs","rolled-back VFG perf-optimized preference not saved");
+            }
         }
-        if (!frame.changed && haveSnapshot) return fgRollback||nrRollback;
+        if (srRollback) {
+            if (draftGlobals.videoSrQuality == before.videoSrQuality)
+                draftGlobals.videoSrQuality = restored.videoSrQuality;
+            if (draftGlobals.dualSrQuality == before.dualSrQuality)
+                draftGlobals.dualSrQuality = restored.dualSrQuality;
+        }
+        if (fgRollback || srRollback || nrEnableRollback || srEnableRollback)
+            options=engine::PlayerOptions::from(restored,engine::runtimeOrder(acceptedChain));
+        const bool rolledBack = fgRollback || nrRollback || nrLabRollback || srRollback || nrEnableRollback || srEnableRollback;
+        if (!frame.changed && haveSnapshot) return rolledBack;
         snapshot = frame.snapshot;
         publishedRevision = frame.revision;
         haveSnapshot = true;
@@ -900,7 +1211,16 @@ struct QmlPlayerBridge::Impl {
              snapshot.transport == engine::TransportState::Empty ||
              snapshot.transport == engine::TransportState::Stopping))
             openingSource = false;
-        return fgRollback||nrRollback;
+        return rolledBack;
+    }
+
+    bool rifeHdrPreview(const engine::EnhancementSettings& settings) const {
+        return snapshot.running && !snapshot.image && settings.useHdrPreview(snapshot.sourceHdr, displayHdr > 0);
+    }
+    static constexpr const char* rifeHdrReasonSource =
+        "RIFE 补帧仅支持 SDR 输出。请切换到 SDR 预览后再启用。";
+    static QString rifeHdrReason() {
+        return QmlPlayerBridge::tr(rifeHdrReasonSource);
     }
 
     // The chain is the source of truth for the stage settings; every commit
@@ -974,7 +1294,12 @@ struct QmlPlayerBridge::Impl {
             if (!projected->firstOf(engine::EffectType::SuperResolution)) {
                 s.srTarget = previous.srTarget; s.videoSrQuality = previous.videoSrQuality;
                 s.dlssSrModel = previous.dlssSrModel;
+                s.fsrSrSharpness=previous.fsrSrSharpness;
+                s.fsrSrVersion=previous.fsrSrVersion;
+                s.vsrStrength=previous.vsrStrength;
+                s.nisSharpness=previous.nisSharpness;
                 s.srPrescale = previous.srPrescale; s.srOutput = previous.srOutput;
+                s.smartSr = previous.smartSr;
                 s.dualSrEnabled=previous.dualSrEnabled;s.dualSrTarget=previous.dualSrTarget;s.dualSrQuality=previous.dualSrQuality;
             }
             if (!projected->firstOf(engine::EffectType::FrameGeneration)){
@@ -991,6 +1316,12 @@ struct QmlPlayerBridge::Impl {
         const auto order = engine::runtimeOrder(*projected);
         const bool changed = s != previous || order != engine::runtimeOrder(acceptedChain);
         if (apply && changed) {
+            if (s.frameGenerationBackend == engine::FrameGenerationBackend::Rife && s.multiplier > 1 &&
+                (previous.frameGenerationBackend != s.frameGenerationBackend || previous.multiplier != s.multiplier) &&
+                rifeHdrPreview(s)) {
+                validation = {false, rifeHdrReasonSource};
+                return false;
+            }
             if (const auto reason = unavailableEffects(s); !reason.isEmpty()) {
                 validation = {false, "当前硬件或包不支持所选效果，请查看组件页"};
                 veyra::log::warn("effect-availability", reason.toStdString());
@@ -1007,32 +1338,34 @@ struct QmlPlayerBridge::Impl {
         options = engine::PlayerOptions::from(s,order);
         return true;
     }
+    bool streamStatsVisible = false;
 #ifdef VEYRA_ENABLE_MOONLIGHT
     // --- PC streaming (Moonlight). Last, so they are destroyed first: the model joins its workers.
     QTimer* moonlightTimer = nullptr;
-    bool moonlightWantCapture = false, moonlightStatsVisible = false, moonlightWasActive = false;
+    bool moonlightWantCapture = false, moonlightWasActive = false;
     int moonlightStatsTicks = 0;
-    std::unique_ptr<ui::MoonlightInputCapture> moonlightCapture;
     std::unique_ptr<ui::MoonlightModel> moonlight;
 #endif
 #ifdef VEYRA_ENABLE_XBOX
     QTimer* xboxTimer = nullptr;
+    QVariantMap xboxControlState;
     bool xboxWasActive = false;
     int xboxStatsTicks = 0;
     std::unique_ptr<ui::XboxModel> xbox;   // last: joins its worker first
+#endif
+#if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_MOONLIGHT) || defined(VEYRA_ENABLE_XBOX)
+    std::unique_ptr<ui::StreamInputCapture> streamInput;
 #endif
 
     // Last published snapshot and the revision it came from. Polling compares
     // revisions, so an unchanged snapshot costs one comparison per tick.
 
     // The chain the UI edits, kept in step with the facade's pending settings.
-    uint64_t fgAutoSession = 0;       // 已为哪个会话决定过档位
 };
 
 
 uint32_t primaryGpuVendor();
 bool fsr4Possible();
-const DXGI_ADAPTER_DESC1* engineAdapterDesc();
 bool vfgHardwarePossible();
 unsigned normalizeFgMultiplier(unsigned value, engine::FrameGenerationBackend backend, unsigned cap);
 QString fgEffectId(engine::FrameGenerationBackend backend);

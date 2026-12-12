@@ -38,7 +38,7 @@ set(CHIAKI_ENABLE_SETSU OFF CACHE STRING "" FORCE)
 set(CHIAKI_ENABLE_STEAMDECK_NATIVE OFF CACHE STRING "" FORCE)
 set(CHIAKI_ENABLE_STEAM_SHORTCUT OFF CACHE BOOL "" FORCE)
 set(CHIAKI_ENABLE_SPEEX OFF CACHE STRING "" FORCE)
-set(CHIAKI_ENABLE_RUDP OFF CACHE STRING "" FORCE)
+set(CHIAKI_ENABLE_RUDP ON CACHE STRING "" FORCE)
 set(CHIAKI_LIB_ENABLE_OPUS ON CACHE BOOL "" FORCE)
 set(CHIAKI_LIB_ENABLE_MBEDTLS OFF CACHE BOOL "" FORCE)
 set(CHIAKI_USE_SYSTEM_NANOPB OFF CACHE STRING "" FORCE)
@@ -71,3 +71,10 @@ target_link_libraries(veyra_remoteplay_feedback_wire_tests PRIVATE chiaki-lib ws
 enable_testing()
 add_test(NAME remoteplay-feedback-wire COMMAND veyra_remoteplay_feedback_wire_tests)
 set_tests_properties(remoteplay-feedback-wire PROPERTIES TIMEOUT 15)
+
+# Exercise both real Takion socket-setup paths without contacting a console.
+add_executable(veyra_remoteplay_udp_buffer_tests
+    "${VEYRA_ROOT}/tests/remoteplay/UdpReceiveBufferTests.c")
+target_link_libraries(veyra_remoteplay_udp_buffer_tests PRIVATE chiaki-lib ws2_32)
+add_test(NAME remoteplay-udp-buffer COMMAND veyra_remoteplay_udp_buffer_tests)
+set_tests_properties(remoteplay-udp-buffer PROPERTIES TIMEOUT 15 LABELS "native-core")

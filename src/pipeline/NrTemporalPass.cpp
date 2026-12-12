@@ -25,7 +25,7 @@ bool NrTemporalPass::initialize(ID3D12Device* device,ID3D12Resource* base,ID3D12
     // its own pair of half-extent textures. Other routes never allocate them and
     // bind the guide history into those slots instead: the shader cannot read
     // them outside route 4, so an unused binding is safe and costs nothing.
-    const bool lowFrequency=routeOf(tier)==4;
+    bool lowFrequency=routeOf(tier)==4;
     if(lowFrequency){
         lowWidth_=(width_+1)/2;lowHeight_=(height_+1)/2;
         lowResidual_=makeTexture(device,lowWidth_,lowHeight_,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
@@ -36,22 +36,31 @@ bool NrTemporalPass::initialize(ID3D12Device* device,ID3D12Resource* base,ID3D12
     for(unsigned i=0;i<2;++i){history_[i]=makeTexture(device,width_,height_,DXGI_FORMAT_R16G16B16A16_FLOAT,true);guide_[i]=makeTexture(device,width_,height_,DXGI_FORMAT_R16G16B16A16_FLOAT,true);if(!history_[i]||!guide_[i])return false;}
     std::vector<uint8_t> shader;
     // 7 SRVs (base, raw, history, guide, motion, low residual, low guide), 3 UAVs,
-    // 44 constants: original 24, Route/LowSize/pad, optional 16-float correction.
+    // 44 constants: original 24, Route/LowSize/pad, correction and look limits.
     if(!raw_||!pass_.loadShader("NrTemporal.dxil",shader)||!pass_.create(device,shader,20,7,3,44))return false;
     if(lowFrequency){
         std::vector<uint8_t> reduce;
         // 3 SRVs + 2 UAVs = 5 slots per phase, two phases. The 24 constants
         // include per-region protection; enabling one region must not disable
         // every half-resolution observation in the frame.
-        if(!reducePass_.loadShader("NrTemporalReduce.dxil",reduce)||!reducePass_.create(device,reduce,10,3,2,24))return false;
-        DescriptorStager reduceStaging;if(!reduceStaging.initialize(device,10))return false;
-        for(unsigned i=0;i<2;++i){
-            // Input and Base are the same image in this graph; the reduce shader
-            // only needs the difference Raw - Base plus the guide.
-            ID3D12Resource* sources[]={base,base,raw_.Get()};
-            for(unsigned j=0;j<3;++j)reduceStaging.stageSrv(sources[j],nullptr,reducePass_.heap.Get(),i*5+j);
-            makeUav(device,lowResidual_.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,cpuHandleOf(reducePass_,i*5+3));
-            makeUav(device,lowGuide_.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,cpuHandleOf(reducePass_,i*5+4));
+        if(!reducePass_.loadShader("NrTemporalReduce.dxil",reduce)||!reducePass_.create(device,reduce,10,3,2,24)){
+            veyra::log::warn("nr-temporal","NrTemporalReduce.dxil unavailable; falling back from LowFrequency to Flow temporal mode (#521)");
+            reducePass_={};
+            lowResidual_.Reset();
+            lowGuide_.Reset();
+            lowWidth_=width_;lowHeight_=height_;
+            tier_=engine::NrAntiFlicker::Flow;
+            lowFrequency=false;
+        }else{
+            DescriptorStager reduceStaging;if(!reduceStaging.initialize(device,10))return false;
+            for(unsigned i=0;i<2;++i){
+                // Input and Base are the same image in this graph; the reduce shader
+                // only needs the difference Raw - Base plus the guide.
+                ID3D12Resource* sources[]={base,base,raw_.Get()};
+                for(unsigned j=0;j<3;++j)reduceStaging.stageSrv(sources[j],nullptr,reducePass_.heap.Get(),i*5+j);
+                makeUav(device,lowResidual_.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,cpuHandleOf(reducePass_,i*5+3));
+                makeUav(device,lowGuide_.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,cpuHandleOf(reducePass_,i*5+4));
+            }
         }
     }
     DescriptorStager staging;if(!staging.initialize(device,20))return false;
@@ -68,7 +77,8 @@ bool NrTemporalPass::initialize(ID3D12Device* device,ID3D12Resource* base,ID3D12
 }
 void NrTemporalPass::run(ID3D12GraphicsCommandList* list,StateTracker& tracker,bool reset,bool haveMotion,double frameMs,
                          float total,const engine::ProtectionSettings& protection,
-                         const engine::NrCorrectionSettings& correction,bool hdr){
+                         const engine::NrCorrectionSettings& correction,bool hdr,
+                         const engine::NrFineTuneSettings& fineTune){
     const auto i=index_;
     // An interval outside the window is not a normal step: the history chain was
     // built on a different cadence, so it must not be blended across. Judging it
@@ -82,27 +92,31 @@ void NrTemporalPass::run(ID3D12GraphicsCommandList* list,StateTracker& tracker,b
     // refinement requests 40 ms. No future frames or presentation holdback.
     const float stability=correction.enabled?(correction.automatic?correction.autoAmount:correction.stability):1.f;
     const float weight=useHistory?float(std::exp(-frameMs/responseMs_))*stability:0.f;
-    const unsigned route=routeOf(tier_);
-    if(route==4){
+    const unsigned requestedRoute=routeOf(tier_);
+    const bool useLowFrequency=(requestedRoute==4u)&&reducePass_.pso&&lowResidual_&&lowGuide_;
+    const unsigned route=useLowFrequency?4u:(requestedRoute==4u?routeOf(engine::NrAntiFlicker::Flow):requestedRoute);
+    if(useLowFrequency){
         // The reduce pass writes the *other* phase's half-resolution pair, which
         // the main pass then reads as its current observation.
-        tracker.transition(list,base_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        tracker.transition(list,raw_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        for(auto* r:{lowResidual_.Get(),lowGuide_.Get()})tracker.transition(list,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        tracker.queueTransition(list,base_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        tracker.queueTransition(list,raw_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        for(auto* r:{lowResidual_.Get(),lowGuide_.Get()})tracker.queueTransition(list,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        tracker.flushBarriers(list);
         float rc[24]={std::bit_cast<float>(width_),std::bit_cast<float>(height_),
                       std::bit_cast<float>(lowWidth_),std::bit_cast<float>(lowHeight_),
-                      0.f,protection.enabled?1.f:0.f,protection.featherPixels,0.f};
+                      std::bit_cast<float>(hdr?1u:0u),protection.enabled?1.f:0.f,protection.featherPixels,0.f};
         for(unsigned n=0;n<4;++n){const auto r=engine::protectionConstants(protection.regions[n]);rc[8+n*4]=r[0];rc[9+n*4]=r[1];rc[10+n*4]=r[2];rc[11+n*4]=r[3];}
         reducePass_.bind(list,rc,gpuHandleOf(reducePass_,0).ptr,gpuHandleOf(reducePass_,3).ptr);
         list->Dispatch((lowWidth_+7)/8,(lowHeight_+7)/8,1);
-        for(auto* r:{lowResidual_.Get(),lowGuide_.Get()}){tracker.uavBarrier(list,r);tracker.transition(list,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);}
+        for(auto* r:{lowResidual_.Get(),lowGuide_.Get()})tracker.queueTransition(list,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    tracker.transition(list,raw_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    tracker.transition(list,base_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    tracker.transition(list,motion_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    tracker.transition(list,history_[1-i].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    tracker.transition(list,guide_[1-i].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    for(auto* r:{output_,history_[i].Get(),guide_[i].Get()})tracker.transition(list,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker.queueTransition(list,raw_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.queueTransition(list,base_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.queueTransition(list,motion_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.queueTransition(list,history_[1-i].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.queueTransition(list,guide_[1-i].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    for(auto* r:{output_,history_[i].Get(),guide_[i].Get()})tracker.queueTransition(list,r,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker.flushBarriers(list);
     float c[44]={std::bit_cast<float>(width_),std::bit_cast<float>(height_),weight,total,protection.enabled?1.f:0.f,protection.featherPixels,preserveExactIdentity_?1.f:0.f,sourceAdaptiveHistory_?1.f:0.f};
     for(unsigned n=0;n<4;++n){const auto r=engine::protectionConstants(protection.regions[n]);c[8+n*4]=r[0];c[9+n*4]=r[1];c[10+n*4]=r[2];c[11+n*4]=r[3];}
     // Route and the low-frequency extent follow the region block. The shader
@@ -115,9 +129,16 @@ void NrTemporalPass::run(ID3D12GraphicsCommandList* list,StateTracker& tracker,b
     c[27]=0.f;
     const auto controls=correction.constants(hdr);
     std::copy(controls.begin(),controls.end(),c+28);
+    if(fineTune.active()){
+        c[40]=1.f;
+        c[41]=fineTune.maxBrighten;
+        c[42]=fineTune.maxDarken;
+        c[43]=fineTune.maxChroma;
+    }
     pass_.bind(list,c,gpuHandleOf(pass_,i*10).ptr,gpuHandleOf(pass_,i*10+7).ptr);
     list->Dispatch((width_+7)/8,(height_+7)/8,1);
-    for(auto* r:{output_,history_[i].Get(),guide_[i].Get()}){tracker.uavBarrier(list,r);tracker.transition(list,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);}
+    for(auto* r:{output_,history_[i].Get(),guide_[i].Get()})tracker.queueTransition(list,r,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    tracker.flushBarriers(list);
     valid_=true;index_=1-i;
 }
 void NrTemporalPass::close(){

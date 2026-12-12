@@ -824,6 +824,20 @@ __declspec(noinline) void testEditorGlobalSettings() {
     check(PresetLibrary::applyToEditor(*entry, *target, values).accepted &&
           target->globals == document->globals && target->layout == document->layout,
           "globals: complete preset restores disconnected draft globals");
+    auto nodeSettings = initial;
+    nodeSettings.multiplier = 4;
+    nodeSettings.frameGenerationBackend = FrameGenerationBackend::Vfg;
+    nodeSettings.vfgQuality = 2;
+    target->nodes = toChain(nodeSettings);
+    target->nodes.mode = ChainMode::Node;
+    target->layout.initialize(target->nodes);
+    target->globals = ChainGlobalSettings::capture(nodeSettings);
+    entry->nodeConfiguration = ChainConfiguration::capture(entry->chain, initial);
+    entry->contents = presetContentMask(PresetContent::Chain);
+    values = initial;
+    check(PresetLibrary::applyToEditor(*entry, *target, values).accepted &&
+          target->nodes.fgMultiplier == 4 && target->globals->fgBackend == FrameGenerationBackend::Vfg &&
+          target->globals->vfgQuality == 2, "globals: partial chain keeps the draft's VFG settings and multiplier");
     auto invalid = std::make_unique<ChainSession>(*restored);
     const auto retained = std::make_unique<ChainSession>(*invalid);
     { std::ofstream file(draftPath, std::ios::binary | std::ios::trunc); file << bytes << "garbage"; }
@@ -946,8 +960,12 @@ void testNrCorrectionStorage() {
     }
     EnhancementSettings invalid;invalid.residual.total=5.001f;
     check(!invalid.validate().empty(),"NR correction: above five rejected");
-    invalid.residual.total=5;invalid.residual.color=2.001f;
-    check(!invalid.validate().empty(),"NR correction: component gain retains old limit");
+    // 2.2.3 beta.2 widened the four component gains from 2 to 3.5 (NR studio);
+    // the total stays at 5.
+    invalid.residual.total=5;invalid.residual.color=3.5f;
+    check(invalid.validate().empty(),"NR correction: component gain accepts 3.5");
+    invalid.residual.color=3.501f;
+    check(!invalid.validate().empty(),"NR correction: component gain above 3.5 rejected");
     invalid.residual.color=1;invalid.residual.correction.highlight=1.01f;
     check(!invalid.validate().empty(),"NR correction: invalid protection rejected even while disabled");
     invalid.residual.correction={};invalid.residual.correction.neutral=1.001f;
@@ -1006,6 +1024,29 @@ __declspec(noinline) void testFlowStorage() {
         check(fresh.load()&&fresh.entries().size()==2&&fresh.entries()[0]==*legacy&&fresh.entries()[1]==entry,
               "flow migration: fresh base-path reader finds upgraded rendering/VFG library");
     }
+}
+__declspec(noinline) void testNvidiaFlowGridStorage() {
+    EnhancementSettings settings;settings.nvidiaFlowGrid=1;
+    const auto sessionPath=scratch(L"nvidia-flow-grid-session.v1");
+    const auto session=ChainSession::initial(settings);
+    ChainSessionStore writer(sessionPath);
+    check(writer.save(session),"save a nondefault NVIDIA grid to the session sidecar");
+    ChainSession loaded;ChainSessionStore reader(sessionPath);
+    check(reader.load(loaded)&&loaded==session,"restore the NVIDIA grid from the graph session");
+    settings.nvidiaFlowGrid=2;
+    PresetEntry entry;entry.name=L"NVIDIA grid";entry.chain=toChain(settings);
+    entry.contents=presetContentMask(PresetContent::Flow);
+    entry.flow=PresetFlowSettings::capture(settings);
+    const auto presetPath=scratch(L"nvidia-flow-grid-library.v1");
+    PresetLibrary library(presetPath);library.setIncludeBuiltins(false);
+    check(library.load()&&library.put(entry),"save a NVIDIA grid-only flow preset");
+    PresetLibrary fresh(presetPath);fresh.setIncludeBuiltins(false);
+    check(fresh.load()&&fresh.entries().size()==1&&fresh.entries()[0]==entry,"restore the NVIDIA grid-only flow preset");
+    EnhancementSettings target;PresetLibrary::apply(entry,target);
+    check(target.nvidiaFlowGrid==2,"applying the flow section restores the NVIDIA grid");
+    entry.contents=presetContentMask(PresetContent::Chain);target.nvidiaFlowGrid=1;
+    PresetLibrary::apply(entry,target);
+    check(target.nvidiaFlowGrid==1,"applying a chain without the flow section keeps the NVIDIA grid");
 }
 __declspec(noinline) void testFlowApplication() {
     auto source=sample();source.flow=FlowQuality::Quality;source.opticalFlowBackend=OpticalFlowBackend::AmdFidelityFx;
@@ -1132,6 +1173,46 @@ __declspec(noinline) void testDualSrStorage() {
     check(readBytes(std::filesystem::path(sessionPath).concat(L".dual-sr")).starts_with("VEYRA_CHAIN_SESSION 12"),"dual session uses v12 sidecar");
     auto back=std::make_unique<ChainSession>();ChainSessionStore reload(sessionPath);
     check(reload.load(*back)&&back->configurations[0].dualSrEnabled&&back->configurations[0].dualSrQuality==2&&back->configurations[0].dualSrTarget==s.dualSrTarget,"session reload preserves independent second target and quality");
+}
+// Smart SR (2026-11-22): library v29 / session v24 in .smart-sr files; every
+// older file keeps its bytes, and the sidecar keeps owning later saves.
+__declspec(noinline) void testSmartSrStorage() {
+    EnhancementSettings source;source.nr=false;source.sr=true;source.videoSrQuality=4;
+    const auto libraryPath=scratch(L"smart-sr-library.v1");
+    for(const auto* suffix:{L".field-render",L".field-render.smart-sr",L".smart-sr"})std::filesystem::remove(std::filesystem::path(libraryPath).concat(suffix));
+    PresetLibrary writer(libraryPath);writer.setIncludeBuiltins(false);
+    PresetEntry entry;entry.name=L"smart";entry.kind=ChainMode::List;
+    entry.contents=presetContentMask(PresetContent::Chain);entry.chain=toChain(source);
+    entry.globals=ChainGlobalSettings::capture(source);
+    check(writer.load()&&writer.put(entry),"smart SR presets: save a library without it");
+    const auto legacyLibrary=std::filesystem::path(libraryPath).concat(L".field-render");
+    const auto rollback=readBytes(legacyLibrary);
+    check(!rollback.empty()&&!rollback.starts_with("VEYRA_PRESET_LIBRARY 29"),"smart SR presets: off keeps the older format");
+    entry.globals->smartSr=true;entry.globals->fsrSrSharpness=35;
+    check(writer.put(entry,true)&&readBytes(legacyLibrary)==rollback,"smart SR presets: the older library keeps its bytes");
+    check(readBytes(std::filesystem::path(libraryPath).concat(L".smart-sr")).starts_with("VEYRA_PRESET_LIBRARY 29"),"smart SR presets: v29 sidecar");
+    PresetLibrary reader(libraryPath);reader.setIncludeBuiltins(false);
+    check(reader.load()&&reader.entries().size()==1&&reader.entries()[0].globals&&reader.entries()[0].globals->smartSr,"smart SR presets: a fresh reader finds the sidecar");
+    auto applied=source;if(!reader.entries().empty())PresetLibrary::apply(reader.entries()[0],applied);
+    check(applied.smartSr&&applied.fsrSrSharpness==35,"smart SR presets: applying the chain restores the switch");
+    const auto exported=scratch(L"smart-sr-export.v29");
+    check(writer.exportEntry(0,exported)&&readBytes(exported).starts_with("VEYRA_PRESET_LIBRARY 29"),"smart SR presets: export declares v29");
+    entry.globals->smartSr=false;
+    check(writer.put(entry,true)&&readBytes(legacyLibrary)==rollback,"smart SR presets: turning it off stays in the sidecar");
+
+    const auto sessionPath=scratch(L"smart-sr-session.v1");
+    for(const auto* suffix:{L".smart-sr",L".p3-editor",L".p3-editor.p3-globals",L".p3-editor.smart-sr"})std::filesystem::remove(std::filesystem::path(sessionPath).concat(suffix));
+    std::filesystem::remove(sessionPath);
+    auto session=std::make_unique<ChainSession>(ChainSession::initial(source));
+    ChainSessionStore sessions(sessionPath);
+    check(sessions.save(*session),"smart SR session: save the file without it");
+    const auto sessionRollback=readBytes(sessionPath);
+    session->configurations[0].smartSr=true;session->configurations[0].fsrSrSharpness=35;
+    check(sessions.save(*session)&&readBytes(sessionPath)==sessionRollback,"smart SR session: the older session keeps its bytes");
+    check(readBytes(std::filesystem::path(sessionPath).concat(L".smart-sr")).starts_with("VEYRA_CHAIN_SESSION 24"),"smart SR session: v24 sidecar");
+    auto restored=std::make_unique<ChainSession>();ChainSessionStore reopened(sessionPath);
+    check(reopened.load(*restored)&&*restored==*session&&restored->configurations[0].smartSr&&!restored->configurations[1].smartSr,
+          "smart SR session: List and Node values round-trip independently");
 }
 __declspec(noinline) void testSrStageStorage() {
     EnhancementSettings source;source.nr=false;source.sr=true;source.videoSrQuality=3;
@@ -1460,6 +1541,88 @@ __declspec(noinline) void testDedupModeMigration() {
               "dedup migration: an unknown mode is refused without overwriting the valid preset");
     }
 }
+__declspec(noinline) void testHalfRateVariants() {
+    const auto path=scratch(L"half-rate-library.v1");
+    PresetLibrary library(path);library.setIncludeBuiltins(false);
+    check(library.load(),"half-rate variants: load empty library");
+    PresetEntry entry;entry.name=L"existing compatibility";entry.chain=toChain({});
+    entry.contents=presetContentMask(PresetContent::Flow);
+    entry.flow=PresetFlowSettings{OpticalFlowBackend::Nvidia,FlowQuality::Balanced,false,ContentRate::Capture60To30};
+    check(library.put(entry),"half-rate variants: old library writes value 5");
+    const auto oldPath=std::filesystem::path(path).concat(L".flow");
+    const auto oldBytes=readBytes(oldPath);
+    auto original=entry;original.name=L"original cadence";original.flow->content=ContentRate::Capture60To30Original;
+    EnhancementSettings frameOptions;
+    fromChain(original.chain,frameOptions);
+    frameOptions.frameGenerationBackend=FrameGenerationBackend::Rife;
+    frameOptions.exclusion.enabled=true;
+    frameOptions.exclusion.regions[0]={.1f,.2f,.6f,.8f,true};
+    frameOptions.exclusion.regions[0].content=ExclusionContent::Hud;
+    original.chain=toChain(frameOptions);
+    original.fg.backend=FrameGenerationBackend::Rife;
+    original.contents|=presetContentMask(PresetContent::Chain)|presetContentMask(PresetContent::FrameGeneration);
+    check(!oldBytes.empty()&&library.put(original),"half-rate variants: store original alongside value 5");
+    const auto sidePath=std::filesystem::path(oldPath).concat(L".fg-options");
+    check(readBytes(sidePath).starts_with("VEYRA_PRESET_LIBRARY 25\n")&&readBytes(oldPath)==oldBytes,
+          "half-rate variants: library v25 sidecar preserves rollback copy");
+    PresetLibrary reopened(path);reopened.setIncludeBuiltins(false);
+    check(reopened.load()&&reopened.entries().size()==2&&reopened.entries()[0]==entry&&reopened.entries()[1]==original,
+          "half-rate variants: both entries survive library reopen");
+    const auto exported=scratch(L"original-cadence.vpreset");
+    check(reopened.exportEntry(1,exported),"half-rate variants: original cadence exports");
+    auto importedPath=scratch(L"half-import.v1");
+    PresetLibrary imported(importedPath);imported.setIncludeBuiltins(false);
+    std::wstring name;
+    check(imported.load()&&imported.importFile(exported,name)&&imported.entries().size()==1&&imported.entries()[0]==original,
+          "half-rate variants: .vpreset imports its original cadence");
+    // Versions 22 and later stored an auto-multiplier flag immediately after strict admission.
+    // Import a legacy preset with the flag enabled and preserve the user's explicit multiplier.
+    auto legacyBytes=readBytes(exported);
+    std::istringstream legacyFields(legacyBytes);
+    std::string header;
+    std::getline(legacyFields,header);
+    std::getline(legacyFields,header);
+    std::string nameField,noteField;
+    legacyFields>>std::quoted(nameField)>>std::quoted(noteField);
+    for(int field=0;field<11;++field){int value=0;legacyFields>>value;}
+    legacyFields>>std::ws;
+    const auto flagAt=static_cast<size_t>(legacyFields.tellg());
+    const bool foundFlag=flagAt<legacyBytes.size()&&legacyBytes[flagAt]=='0';
+    check(foundFlag,"legacy auto FG: locate retired field in exported v25 preset");
+    if(foundFlag){
+        legacyBytes[flagAt]='1';
+        const auto legacyFile=scratch(L"legacy-auto-on.vpreset");
+        {std::ofstream file(legacyFile,std::ios::binary);file<<legacyBytes;}
+        PresetLibrary legacy(scratch(L"legacy-auto-import.v1"));legacy.setIncludeBuiltins(false);
+        std::wstring importedName;
+        check(legacy.load()&&legacy.importFile(legacyFile,importedName)&&legacy.entries().size()==1&&legacy.entries()[0]==original,
+              "legacy auto FG: import enabled bit and preserve explicit settings");
+    }
+    check(reopened.erase(1),"half-rate variants: delete original-only preset");
+    PresetLibrary finalReader(path);finalReader.setIncludeBuiltins(false);
+    check(finalReader.load()&&finalReader.entries().size()==1&&finalReader.entries()[0]==entry&&
+          readBytes(oldPath)==oldBytes,"half-rate variants: subsequent edits keep using sidecar");
+
+    const auto sessionPath=scratch(L"half-rate-session.v1");
+    auto session=std::make_unique<ChainSession>(ChainSession::initial({}));
+    ChainSessionStore writer(sessionPath);
+    check(writer.save(*session),"half-rate variants: save legacy mode session");
+    const auto oldSession=readBytes(sessionPath);
+    session->originalHalfRate=true;
+    session->configurations[0].chain=original.chain;
+    session->configurations[0].fgBackend=FrameGenerationBackend::Rife;
+    check(!oldSession.empty()&&writer.save(*session),"half-rate variants: save v20 session with RIFE and HUD");
+    const auto sessionSide=std::filesystem::path(sessionPath).concat(L".fg-options");
+    check(readBytes(sessionPath)==oldSession&&readBytes(sessionSide).starts_with("VEYRA_CHAIN_SESSION 20\n"),
+          "half-rate variants: separate session leaves old session intact");
+    ChainSessionStore reader(sessionPath);
+    auto restored=std::make_unique<ChainSession>();
+    check(reader.load(*restored)&&*restored==*session,"half-rate variants: original session round trip");
+    session->originalHalfRate=false;
+    check(writer.save(*session)&&readBytes(sessionPath)==oldSession,"half-rate variants: leave original mode");
+    ChainSessionStore switched(sessionPath);
+    check(switched.load(*restored)&&*restored==*session,"half-rate variants: restart after leaving original mode");
+}
 __declspec(noinline) void testAutomaticMultiplierCompatibility() {
     auto session = std::make_unique<ChainSession>(ChainSession::initial(sample()));
     check(session->select(ChainMode::Node), "auto FG: initialize editor mode");
@@ -1467,24 +1630,417 @@ __declspec(noinline) void testAutomaticMultiplierCompatibility() {
     editor->nodes=session->configurations[1].chain;
     check(editor->layout.initialize(editor->nodes).accepted,"auto FG: initialize editor layout");
     editor->globals=static_cast<const ChainGlobalSettings&>(session->configurations[1]);
-    editor->nodes.fgAutoMultiplier=true;
+    editor->nodes.fgMultiplier=4;
     session->configurations[1].editor=editor;
-    session->configurations[0].chain.fgAutoMultiplier=true;
+    session->configurations[0].chain.fgMultiplier=3;
     const auto path=scratch(L"auto-fg-session.v1");
     ChainSessionStore writer(path);
-    check(writer.save(*session),"auto FG: session v17 with independent editor serializes");
+    check(writer.save(*session),"manual FG: session with independent editor serializes");
     auto restored=std::make_unique<ChainSession>();ChainSessionStore reader(path);
-    check(reader.load(*restored)&&*restored==*session,"auto FG: list and editor flags survive restart");
+    check(reader.load(*restored)&&*restored==*session,"auto FG: manual list and editor multipliers survive restart");
     PresetLibrary library(scratch(L"auto-fg-library.v1"));library.setIncludeBuiltins(false);library.load();
     PresetEntry entry;entry.name=L"auto FG";entry.kind=ChainMode::Node;
     entry.chain=session->configurations[1].chain;entry.nodeConfiguration=session->configurations[1];
-    check(library.put(entry),"auto FG: preset with editor v17 serializes");
+    check(library.put(entry),"manual FG: preset with editor serializes");
 }
+__declspec(noinline) void testFrameGenerationOffPreset() {
+    auto on = sample();
+    auto chain = toChain(on);
+    auto settings = on;
+    check(chain.firstOf(EffectType::FrameGeneration) && chain.firstOf(EffectType::FrameGeneration)->enabled,
+          "FG off preset: fixture starts with frame generation on");
+    auto off = on;
+    off.multiplier = 1;
+    PresetEntry entry;
+    entry.name = L"FG off";
+    entry.kind = ChainMode::List;
+    entry.contents = presetContentMask(PresetContent::Chain);
+    entry.chain = toChain(off);
+    entry.fg = {1, on.frameGenerationBackend};
+    entry.color = off.color;
+    const auto applied = PresetLibrary::applyToChain(entry, chain, settings);
+    const auto* node = chain.firstOf(EffectType::FrameGeneration);
+    check(applied.accepted && node && !node->enabled && settings.multiplier == 1,
+          "a chain saved with frame generation off stays off after an FG preset");
+    check(PresetLibrary::matchesChain(entry.chain, chain),
+          "the off preset matches the chain it applied, so the selection can move");
+
+    chain = toChain(on);
+    settings = on;
+    entry.contents = presetContentMask(PresetContent::Chain) | presetContentMask(PresetContent::FrameGeneration);
+    entry.fg.multiplier = 1;
+    const auto explicitOff = PresetLibrary::applyToChain(entry, chain, settings);
+    node = chain.firstOf(EffectType::FrameGeneration);
+    check(explicitOff.accepted && node && !node->enabled && settings.multiplier == 1,
+          "frame-generation content of multiplier 1 disables FG");
+
+    chain = toChain(off);
+    settings = off;
+    PresetEntry twice;
+    twice.kind = ChainMode::List;
+    twice.contents = presetContentMask(PresetContent::FrameGeneration);
+    twice.fg = {2, on.frameGenerationBackend};
+    twice.chain = toChain(on);
+    const auto backOn = PresetLibrary::applyToChain(twice, chain, settings);
+    node = chain.firstOf(EffectType::FrameGeneration);
+    check(backOn.accepted && node && node->enabled && settings.multiplier == 2 && chain.fgMultiplier == 2,
+          "an FG multiplier above 1 still turns frame generation on");
+
+    auto current = std::make_unique<NodeEditorDocument>();
+    current->nodes = toChain(on);
+    current->nodes.mode = ChainMode::Node;
+    removeLegacyNodeProtection(current->nodes);
+    check(current->layout.initialize(current->nodes).accepted, "FG off editor: live graph");
+    settings = on;
+    PresetEntry editor = entry;
+    editor.kind = ChainMode::Node;
+    editor.contents = presetContentMask(PresetContent::Chain);
+    editor.chain = toChain(off);
+    editor.chain.mode = ChainMode::Node;
+    removeLegacyNodeProtection(editor.chain);
+    editor.nodeConfiguration = ChainConfiguration::capture(editor.chain, off);
+    auto saved = std::make_shared<NodeEditorDocument>();
+    saved->nodes = editor.chain;
+    check(saved->layout.initialize(saved->nodes).accepted, "FG off editor: saved graph");
+    editor.nodeConfiguration->editor = saved;
+    check(PresetLibrary::applyToEditor(editor, *current, settings).accepted && settings.multiplier == 1 &&
+          current->nodes.firstOf(EffectType::FrameGeneration) &&
+          !current->nodes.firstOf(EffectType::FrameGeneration)->enabled, "FG off editor: saved disabled node remains off");
+}
+__declspec(noinline) void testDisabledFrameGenerationMatch() {
+    EnhancementSettings off;
+    auto saved=toChain(off);
+    auto running=saved;
+    if(auto* node=saved.firstOf(EffectType::FrameGeneration))node->enabled=false;
+    else{
+        auto& newNode=saved.nodes[saved.nodeCount++];
+        newNode.type=EffectType::FrameGeneration;
+        newNode.enabled=false;
+    }
+    saved.fgMultiplier=4;
+    running.fgMultiplier=2;running.fgStrictAdmission=true;
+    check(PresetLibrary::matchesChain(saved,running),"FG off still matches after switching presets");
+    auto* node=saved.firstOf(EffectType::FrameGeneration);
+    node->enabled=true;
+    check(!PresetLibrary::matchesChain(saved,running),"an enabled FG preset remains distinct");
+    node->enabled=false;
+    running.mode=ChainMode::Node;
+    check(!PresetLibrary::matchesChain(saved,running),"matching stays in the selected editor mode");
+}
+__declspec(noinline) void testVideoDenoiseStorage() {
+    const auto path=scratch(L"video-denoise-library.v1");
+    PresetLibrary library(path);
+    library.setIncludeBuiltins(false);
+    PresetEntry base;base.name=L"Legacy denoise-free preset";base.chain=toChain({});
+    base.contents=presetContentMask(PresetContent::Chain);
+    check(library.load()&&library.put(base),"video denoise: write a preset readable by old versions");
+    const auto oldBytes=readBytes(path);
+    EnhancementSettings settings;
+    settings.videoDenoiseEnabled=true;
+    settings.videoDenoise={.36f,.81f};
+    const auto chain=toChain(settings);
+    auto filtered=base;
+    filtered.name=L"Video Denoise";
+    filtered.chain=chain;
+    const auto newer=std::filesystem::path(path).concat(L".video-denoise");
+    check(library.put(filtered)&&readBytes(newer).starts_with("VEYRA_PRESET_LIBRARY 26\n")&&
+          readBytes(path)==oldBytes,"video denoise: v26 sidecar preserves the prior library");
+    PresetLibrary reopened(path);
+    reopened.setIncludeBuiltins(false);
+    check(reopened.load()&&reopened.entries().size()==2&&reopened.entries().back()==filtered,
+          "video denoise: strengths survive reopening the library");
+    const auto preset=scratch(L"video-denoise.vpreset");
+    PresetLibrary imported(scratch(L"import-denoise.v1"));
+    imported.setIncludeBuiltins(false);
+    std::wstring importedName;
+    check(reopened.exportEntry(1,preset)&&imported.load()&&imported.importFile(preset,importedName)&&
+          imported.entries().size()==1&&imported.entries().front()==filtered,
+          "video denoise: individual preset export/import round trip");
+
+    const auto sessionPath=scratch(L"video-denoise-session.v1");
+    auto session=std::make_unique<ChainSession>(ChainSession::initial({}));
+    ChainSessionStore writer(sessionPath);
+    check(writer.save(*session),"video denoise: seed a legacy session");
+    const auto saved=readBytes(sessionPath);
+    check(session->select(ChainMode::Node),"video denoise: initialize node mode");
+    auto doc=std::make_shared<NodeEditorDocument>();
+    doc->nodes=session->configurations[1].chain;
+    auto& node=doc->nodes.nodes[doc->nodes.nodeCount++];
+    node.type=EffectType::VideoDenoise;node.enabled=true;node.videoDenoise=settings.videoDenoise;
+    check(doc->layout.initialize(doc->nodes).accepted,"video denoise: initialize editor layout");
+    check(doc->layout.disconnect(doc->nodes,doc->layout.ids[doc->nodes.nodeCount-1]).accepted,
+          "video denoise: leave a configured node disconnected");
+    session->configurations[1].editor=doc;
+    const auto next=std::filesystem::path(sessionPath).concat(L".video-denoise");
+    check(writer.save(*session)&&readBytes(sessionPath)==saved&&readBytes(next).starts_with("VEYRA_CHAIN_SESSION 21\n"),
+          "video denoise: editor-only payload upgrades without touching the old session");
+    ChainSessionStore reader(sessionPath);
+    auto loaded=std::make_unique<ChainSession>();
+    check(reader.load(*loaded)&&*loaded==*session,"video denoise: editor graph and detached settings restore");
+}
+
+__declspec(noinline) void testNrResidualStackStorage() {
+    EnhancementSettings settings;
+    settings.nr=true;
+    settings.nrLayerCount=2;
+    settings.nrLayers[0].enabled=true;
+    auto& stack=settings.nrLayers[1];
+    stack.enabled=true;
+    stack.residualStack=true;
+    stack.stackStrength=.6f;
+    stack.stackLimit=.7f;
+    stack.stackDetail=.35f;
+    stack.residual.color=.85f;
+    stack.residual.fineTune.enabled=true;
+    stack.residual.fineTune.maxBrighten=.4f;
+
+    const auto libraryPath=scratch(L"nr-residual-layer-library.v1");
+    PresetLibrary library(libraryPath);
+    library.setIncludeBuiltins(false);
+    PresetEntry entry;
+    entry.name=L"NR residual layer";
+    entry.contents=presetContentMask(PresetContent::Chain);
+    entry.chain=toChain(settings);
+    const auto librarySidecar=std::filesystem::path(libraryPath).concat(L".nr-lab");
+    check(library.load()&&library.put(entry)&&readBytes(librarySidecar).starts_with("VEYRA_PRESET_LIBRARY 31\n"),
+          "NR residual layer uses the NR editing library sidecar");
+    PresetLibrary reopened(libraryPath);
+    reopened.setIncludeBuiltins(false);
+    check(reopened.load()&&reopened.entries().size()==1&&reopened.entries().front()==entry,
+          "NR residual layer, gains and Fine-tune round trip in the library");
+
+    const auto sessionPath=scratch(L"nr-residual-layer-session.v1");
+    const auto session=std::make_unique<ChainSession>(ChainSession::initial(settings));
+    ChainSessionStore writer(sessionPath),reader(sessionPath);
+    const auto restored=std::make_unique<ChainSession>();
+    const auto sessionSidecar=std::filesystem::path(sessionPath).concat(L".nr-lab");
+    check(writer.save(*session)&&readBytes(sessionSidecar).starts_with("VEYRA_CHAIN_SESSION 26\n")&&
+          reader.load(*restored)&&*restored==*session,"NR residual layer is restored into an editing session");
+}
+
+__declspec(noinline) void testLegacyNrResidualStackStorage(const std::filesystem::path& fixture) {
+    const auto original=readBytes(fixture);
+    check(original.starts_with("VEYRA_CHAIN_SESSION 25"),"archived NR stack session uses v25");
+    std::istringstream probe(original);
+    std::string line,nestedLibrary;
+    for(unsigned i=0;i<4;++i)std::getline(probe,line);
+    probe>>std::quoted(nestedLibrary);
+    check(bool(probe)&&nestedLibrary.starts_with("VEYRA_PRESET_LIBRARY 30"),"archived session embeds a v30 library");
+    const auto sessionPath=scratch(L"legacy-nr-residual-session.v1");
+    const auto libraryPath=scratch(L"legacy-nr-residual-library.v1");
+    const auto oldSession=std::filesystem::path(sessionPath).concat(L".nr-residual-stack");
+    const auto oldLibrary=std::filesystem::path(libraryPath).concat(L".nr-residual-stack");
+    std::ofstream(oldSession,std::ios::binary)<<original;
+    std::ofstream(oldLibrary,std::ios::binary)<<nestedLibrary;
+
+    const auto loaded=std::make_unique<ChainSession>();
+    ChainSessionStore migration(sessionPath);
+    const auto hasResidualLayer=[](const EffectChain& chain){
+        return std::any_of(chain.nodes.begin(),chain.nodes.begin()+chain.nodeCount,[](const ChainNode& n){
+            return n.type==EffectType::NrEnhance&&n.nr.residualStack;
+        });
+    };
+    check(migration.load(*loaded)&&hasResidualLayer(loaded->configurations[0].chain),
+          "archived v25 session recovers the residual layer");
+    PresetLibrary library(libraryPath);
+    library.setIncludeBuiltins(false);
+    check(library.load()&&library.entries().size()==2&&hasResidualLayer(library.entries().front().chain),
+          "archived v30 library recovers the residual layer");
+    check(library.save()&&readBytes(oldLibrary)==nestedLibrary&&
+          readBytes(std::filesystem::path(libraryPath).concat(L".nr-lab")).starts_with("VEYRA_PRESET_LIBRARY 31\n"),
+          "legacy v30 library is preserved by the migrated save");
+
+    const auto reset=std::make_unique<ChainSession>(ChainSession::initial(EnhancementSettings{}));
+    ChainSessionStore current(sessionPath);
+    check(migration.save(*reset)&&readBytes(oldSession)==original&&
+          readBytes(std::filesystem::path(sessionPath).concat(L".nr-lab")).starts_with("VEYRA_CHAIN_SESSION 26\n")&&
+          current.load(*loaded)&&*loaded==*reset,"deleting the old residual layer saves v26 and preserves the v25 session");
+}
+
+__declspec(noinline) void testCompactSidecar() {
+    constexpr size_t kMaxPath=260; // Windows MAX_PATH
+    const auto probe=scratch(L"compact-probe");
+    const auto dirLength=probe.parent_path().native().size();
+    if(dirLength+187+1+8+5>=kMaxPath){std::printf("SKIP compact sidecar: scratch folder too deep (%zu)\n",dirLength);return;}
+    const auto nameLength=std::min<size_t>(195,kMaxPath-1-8-5-1-dirLength);
+    const auto path=scratch((std::wstring(nameLength-3,L'p')+L".v1").c_str());
+    PresetLibrary library(path);
+    library.setIncludeBuiltins(false);
+    PresetEntry base;base.name=L"Plain";base.chain=toChain({});
+    base.contents=presetContentMask(PresetContent::Chain);
+    check(library.load()&&library.put(base),"compact sidecar: plain preset keeps the original file");
+    EnhancementSettings settings;settings.videoDenoiseEnabled=true;settings.videoDenoise={.36f,.81f};
+    auto filtered=base;filtered.name=L"Video Denoise";filtered.chain=toChain(settings);
+    const auto compact=std::filesystem::path(path).concat(L".compact");
+    check(library.put(filtered)&&std::filesystem::exists(compact)&&
+          !std::filesystem::exists(std::filesystem::path(path).concat(L".video-denoise")),
+          "compact sidecar: an over-long tag goes to the compact file");
+    PresetLibrary reopened(path);
+    reopened.setIncludeBuiltins(false);
+    check(reopened.load()&&reopened.entries().size()==2&&reopened.entries().back()==filtered,
+          "compact sidecar: reopening prefers the compact file");
+    auto renamed=filtered;renamed.name=L"Video Denoise 2";
+    check(reopened.put(renamed)&&std::filesystem::exists(compact),"compact sidecar: later saves stay in it");
+}
+
+// Explicit FSR SR provider generation (fsrSrVersion) + Intel Arc FSR4 SR
+// (kVideoSrFsr4 = 28): library v33 / session v28 live in .fsr-sr-ver sidecars
+// so older builds keep loading the files they wrote.
+__declspec(noinline) void testFsrSrProviderStorage() {
+    EnhancementSettings source;source.nr=false;source.sr=true;source.videoSrQuality=kVideoSrFsr;
+    source.fsrSrVersion=FsrSrVersion::Fsr4;source.fsrSrSharpness=50u;
+    const auto path=scratch(L"fsr-sr-library.v1");
+    PresetLibrary library(path);library.setIncludeBuiltins(false);
+    PresetEntry plain;plain.name=L"No SR choice";plain.kind=ChainMode::List;
+    plain.contents=presetContentMask(PresetContent::Chain);plain.chain=toChain(EnhancementSettings{});
+    check(library.load()&&library.put(plain),"FSR SR presets: write a preset without the provider choice");
+    const auto oldBytes=readBytes(path);
+    const auto fsrSrPath=std::filesystem::path(path).concat(L".fsr-sr-ver");
+    check(!std::filesystem::exists(fsrSrPath),
+          "FSR SR presets: automatic provider never needs a v33 sidecar");
+    auto entry=plain;entry.name=L"FSR SR";entry.chain=toChain(source);
+    entry.globals=ChainGlobalSettings::capture(source);
+    check(library.put(entry),"FSR SR presets: store a provider generation and strength");
+    check(readBytes(fsrSrPath).starts_with("VEYRA_PRESET_LIBRARY 33\n")&&readBytes(path)==oldBytes,
+          "FSR SR presets: v33 upgrades into .fsr-sr-ver and leaves the old library intact");
+    EnhancementSettings arcSource;arcSource.nr=false;arcSource.sr=true;arcSource.videoSrQuality=kVideoSrFsr4;
+    auto arcEntry=plain;arcEntry.name=L"Arc FSR4";arcEntry.chain=toChain(arcSource);
+    arcEntry.globals=ChainGlobalSettings::capture(arcSource);
+    check(library.put(arcEntry)&&readBytes(fsrSrPath).starts_with("VEYRA_PRESET_LIBRARY 33\n")&&readBytes(path)==oldBytes,
+          "FSR SR presets: kVideoSrFsr4 = 28 stays in v33 .fsr-sr-ver");
+    PresetLibrary reader(path);reader.setIncludeBuiltins(false);
+    check(reader.load()&&reader.entries().size()==3&&
+          reader.entries()[1].globals&&reader.entries()[1].globals->fsrSrVersion==FsrSrVersion::Fsr4&&
+          reader.entries()[1].globals->fsrSrSharpness==50u&&
+          reader.entries()[2].globals&&reader.entries()[2].globals->videoSrQuality==kVideoSrFsr4,
+          "FSR SR presets: a fresh reader finds the v33 sidecar");
+    auto applied=EnhancementSettings{};PresetLibrary::apply(reader.entries()[1],applied);
+    check(applied.fsrSrVersion==FsrSrVersion::Fsr4&&applied.fsrSrSharpness==50u,
+          "FSR SR presets: applying the chain restores the provider and the sharpening");
+    const auto colourOnly=[&]{auto copy=reader.entries()[1];copy.contents=presetContentMask(PresetContent::Color);return copy;}();
+    applied.fsrSrVersion=FsrSrVersion::Auto;applied.fsrSrSharpness=0u;
+    PresetLibrary::apply(colourOnly,applied);
+    check(applied.fsrSrVersion==FsrSrVersion::Auto&&applied.fsrSrSharpness==0u,
+          "FSR SR presets: a preset without the rendering part leaves the live choice alone");
+    const auto exported=scratch(L"fsr-sr-export.vpreset");
+    check(reader.exportEntry(1,exported)&&readBytes(exported).starts_with("VEYRA_PRESET_LIBRARY 33\n"),
+          "FSR SR presets: a single .vpreset carries v33");
+    PresetLibrary imported(scratch(L"fsr-sr-import.v1"));imported.setIncludeBuiltins(false);std::wstring importedName;
+    check(imported.load()&&imported.importFile(exported,importedName)&&imported.entries().size()==1&&
+          imported.entries().front().globals->fsrSrVersion==FsrSrVersion::Fsr4&&
+          imported.entries().front().globals->fsrSrSharpness==50u,
+          "FSR SR presets: importing the .vpreset keeps the provider and the sharpening");
+    auto bad=entry;bad.name=L"Bad FSR";bad.globals->fsrSrVersion=FsrSrVersion(kFsrSrVersionCount);
+    check(!library.put(bad)&&readBytes(fsrSrPath).starts_with("VEYRA_PRESET_LIBRARY 33\n")&&readBytes(path)==oldBytes,
+          "FSR SR presets: a version past the enum is rejected without touching either file");
+
+    // Prior sidecars (.video-denoise) survive upgrading to .fsr-sr-ver untouched.
+    const auto denoisePath=scratch(L"fsr-sr-denoise.v1");
+    PresetLibrary denoiseLibrary(denoisePath);denoiseLibrary.setIncludeBuiltins(false);
+    auto denoiseSettings=EnhancementSettings{};denoiseSettings.videoDenoiseEnabled=true;denoiseSettings.videoDenoise={.3f,.7f};
+    auto denoiseEntry=plain;denoiseEntry.name=L"Denoise only";denoiseEntry.chain=toChain(denoiseSettings);
+    const auto denoiseSidecar=std::filesystem::path(denoisePath).concat(L".video-denoise");
+    const auto denoiseFsrSr=std::filesystem::path(denoisePath).concat(L".fsr-sr-ver");
+    check(denoiseLibrary.load()&&denoiseLibrary.put(plain)&&denoiseLibrary.put(denoiseEntry)&&
+          readBytes(denoiseSidecar).starts_with("VEYRA_PRESET_LIBRARY 26\n")&&
+          !std::filesystem::exists(denoiseFsrSr),
+          "FSR SR presets: plain video denoise stays library v26 without an FSR SR payload");
+    const auto denoiseBytes=readBytes(denoiseSidecar);
+    check(denoiseLibrary.put(entry)&&readBytes(denoiseSidecar)==denoiseBytes&&
+          readBytes(denoiseFsrSr).starts_with("VEYRA_PRESET_LIBRARY 33\n"),
+          "FSR SR presets: upgrading never overwrites the v26 denoise sidecar");
+    PresetLibrary denoiseReader(denoisePath);denoiseReader.setIncludeBuiltins(false);
+    check(denoiseReader.load()&&denoiseReader.entries().size()==3&&
+          denoiseReader.entries().back().globals&&
+          denoiseReader.entries().back().globals->fsrSrVersion==FsrSrVersion::Fsr4,
+          "FSR SR presets: the .fsr-sr-ver sidecar wins over a leftover .video-denoise");
+
+    const auto sessionPath=scratch(L"fsr-sr-session.v1");
+    auto session=std::make_unique<ChainSession>(ChainSession::initial(EnhancementSettings{}));
+    ChainSessionStore sessions(sessionPath);
+    check(sessions.save(*session),"FSR SR session: save the rollback session");
+    const auto sessionRollback=readBytes(sessionPath);
+    session->configurations[0].fsrSrVersion=FsrSrVersion::Fsr31;session->configurations[0].fsrSrSharpness=25u;
+    check(sessions.save(*session)&&readBytes(sessionPath)==sessionRollback&&
+          readBytes(std::filesystem::path(sessionPath).concat(L".fsr-sr-ver")).starts_with("VEYRA_CHAIN_SESSION 28\n"),
+          "FSR SR session: v28 saves beside the older session and leaves it byte-identical");
+    check(session->select(ChainMode::Node),"FSR SR session: initialize the node configuration");
+    auto document=std::make_shared<NodeEditorDocument>();document->nodes=session->configurations[1].chain;
+    check(document->layout.initialize(document->nodes).accepted,"FSR SR session: create a node editor document");
+    document->globals=static_cast<const ChainGlobalSettings&>(session->configurations[1]);
+    document->globals->fsrSrVersion=FsrSrVersion::Fsr4;document->globals->fsrSrSharpness=75u;
+    document->globals->videoSrQuality=kVideoSrFsr4;
+    session->configurations[1].editor=document;
+    check(sessions.save(*session),"FSR SR session: save the independent editor draft");
+    auto restored=std::make_unique<ChainSession>();ChainSessionStore reopened(sessionPath);
+    check(reopened.load(*restored)&&*restored==*session,
+          "FSR SR session: both modes and the editor draft round-trip");
+    session->configurations[0].fsrSrVersion=FsrSrVersion::Auto;session->configurations[0].fsrSrSharpness=0u;
+    document->globals->fsrSrVersion=FsrSrVersion::Auto;document->globals->fsrSrSharpness=0u;
+    document->globals->videoSrQuality=kVideoSrFsr;
+    check(sessions.save(*session),"FSR SR session: returning to automatic keeps saving");
+    ChainSessionStore finalReader(sessionPath);
+    check(finalReader.load(*restored)&&*restored==*session,
+          "FSR SR session: the saved automatic choice wins over the older provider");
+}
+
+__declspec(noinline) void testHdrHighlightProtectionStorage() {
+    EnhancementSettings settings;
+    settings.nr = true;
+    check(!settings.model.hdrHighlightProtection, "HDR NR protection defaults to off");
+
+    const auto path = scratch(L"hdr-protection-session.v1");
+    auto session = std::make_unique<ChainSession>(ChainSession::initial(settings));
+    auto restored = std::make_unique<ChainSession>();
+    ChainSessionStore writer(path);
+    check(writer.save(*session) && ChainSessionStore(path).load(*restored) && *restored == *session,
+          "HDR NR protection stays off when loading a session without the field");
+    const auto oldBytes = readBytes(path);
+    check(!oldBytes.empty(), "HDR NR fixture uses the original session file");
+    session->configurations[0].fsrSrVersion = FsrSrVersion::Fsr4;
+    auto* nr = session->configurations[0].chain.firstOf(EffectType::NrEnhance);
+    check(nr != nullptr, "HDR NR fixture has an NR layer");
+    if (!nr) return;
+    nr->nr.model.hdrHighlightProtection = true;
+    check(writer.save(*session) && ChainSessionStore(path).load(*restored) && *restored == *session && readBytes(path) == oldBytes,
+          "HDR NR protection and FSR provider round-trip without changing the original session");
+
+    const auto presetPath = scratch(L"hdr-protection-library.v1");
+    PresetEntry entry;
+    entry.name = L"HDR protection on";
+    entry.chain = session->configurations[0].chain;
+    entry.contents = presetContentMask(PresetContent::Chain);
+    PresetLibrary library(presetPath);
+    library.setIncludeBuiltins(false);
+    check(library.put(entry), "HDR NR protection saves in a chain preset");
+    PresetLibrary reopened(presetPath);
+    reopened.setIncludeBuiltins(false);
+    check(reopened.load() && reopened.entries().size() == 1 && reopened.entries().front().chain == entry.chain,
+          "HDR NR protection persists in the reopened preset library");
+
+    nr->nr.model.hdrHighlightProtection = false;
+    check(writer.save(*session) && ChainSessionStore(path).load(*restored) && *restored == *session,
+          "HDR NR protection can be turned off again and stays off after reopening");
+}
+
 int main(int argc,char** argv) {
+    if(argc==3&&std::string_view(argv[1])=="--nr-stack-legacy"){
+        testLegacyNrResidualStackStorage(argv[2]);
+        return failures?1:0;
+    }
+    testNrResidualStackStorage();
+    testFsrSrProviderStorage();
+    testHdrHighlightProtectionStorage();
+    testNvidiaFlowGridStorage();
+    testVideoDenoiseStorage();
+    testCompactSidecar();
+    testFrameGenerationOffPreset();
+    testDisabledFrameGenerationMatch();
     if(argc==2&&std::string_view(argv[1])=="--dedup-migration"){
-        testDedupModeMigration();testFlowStorage();testFlowApplication();return failures?1:0;
+        testDedupModeMigration();testHalfRateVariants();testFlowStorage();testFlowApplication();return failures?1:0;
     }
     testDedupModeMigration();
+    testHalfRateVariants();
     testAutomaticMultiplierCompatibility();
     testOutputControlStorage();
     testEffectNodeStorage();
@@ -1492,6 +2048,7 @@ int main(int argc,char** argv) {
     testBeautyNodeStorage();
     testDlssSrModels();
     testSrStageStorage();
+    testSmartSrStorage();
     testDualSrStorage();
     testFlowStorage();
     testFlowApplication();

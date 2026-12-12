@@ -105,7 +105,10 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         // One description for the whole job: the stage rules (which SR runs,
         // whether NR/FG are available) come from the same place the preview uses.
         StageRequest stages;stages.nr=options.nr;stages.sr=options.sr;stages.fg=options.fg;stages.fgMultiplier=options.fgMultiplier;
-        stages.width=info.width;stages.height=info.height;stages.exportJob=true;stages.nvidiaAdapter=nvidiaAdapter;stages.amdNr=amdNrExport;
+        stages.width=info.width;stages.height=info.height;stages.exportJob=true;stages.nvidiaAdapter=nvidiaAdapter;stages.amdNr=amdNrExport;stages.amdAdapter=amdAdapter;
+        if(options.sr&&amdVideoSr(options.settings.videoSrQuality)&&!amdAdapter){
+            failureReason=L"AMD VideoSR 需要在 AMD 显卡上处理";break;
+        }
         const auto plan=describeStages(stages,options.snapshot(),gd);
         // Export keeps the standard DLSS-G model: quality first, no latency to save.
         gd.dlssgLite=false;
@@ -128,25 +131,30 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
                 step.parameterIndex,step.resourceIndex,step.input.width,step.input.height,
                 step.processing.width,step.processing.height,step.output.width,step.output.height));
         }
-        if(options.sr&&!srAvailable)fgNote+=fgNote.empty()?L"当前显卡不能使用所选超分，本次导出关闭超分":L"；当前显卡不能使用所选超分，本次导出关闭超分";
-        if(!nvidiaFeatures&&srAvailable)fgNote+=fgNote.empty()?L"本次导出使用 AMD FSR 超分":L"；本次导出使用 AMD FSR 超分";
+        if(options.sr&&!srAvailable){
+            if(!fgNote.empty())fgNote+=L"；";
+            fgNote+=spatialVideoSr(options.settings.videoSrQuality)?L"片源已达到目标尺寸。调高目标尺寸可启用此算法。":
+                L"当前显卡不能使用所选超分，本次导出关闭超分";
+        }
+        if(!nvidiaFeatures&&srAvailable&&options.settings.videoSrQuality==kVideoSrFsr)fgNote+=fgNote.empty()?L"本次导出使用 AMD FSR 超分":L"；本次导出使用 AMD FSR 超分";
         gd.runtimeAbsPath=runtime::localRuntimeDirectory().wstring();
         // Keep the requested multiplier. Changing it after initialization fails
         // would produce a successful-looking file with different settings.
         bool graphReady=false,fgFailure=false;
         auto startGraph=[&](bool fg,uint32_t multiplier){
             gd.enableFg=fg;gd.fgMultiplier=fg?multiplier:1;
-            if(graph.initialize(gd)&&graph.createViews()){graphReady=true;return;}
+            if(graph.initialize(gd,&cancel)&&!cancel&&graph.createViews()){graphReady=true;return;}
+            if(cancel){graph.shutdown();return;}
             if(graph.failedBackend()==FailedBackend::VideoHdr||(gd.convertVideoHdr()&&!gd.enableNr&&!gd.enableSr&&!gd.enableFg&&graph.failedBackend()==FailedBackend::NgxCore)){
                 graph.shutdown();
                 gd.videoHdr.enabled=false;gd.hdrOutput=gd.hdrInput;
                 fgNote+=L"；RTX Video HDR 初始化失败，本次保留 SDR（错误码见日志）";
-                if(graph.initialize(gd)&&graph.createViews()){graphReady=true;return;}
+                if(graph.initialize(gd,&cancel)&&!cancel&&graph.createViews()){graphReady=true;return;}
             }
             fgFailure=graph.failedBackend()==FailedBackend::Fg;
             graph.shutdown();
         };
-        if(options.fg&&!exportFrameGenerationSupported(options.settings.frameGenerationBackend,nvidiaFeatures)){
+        if(options.fg&&!gd.enableFg){
             failureReason=L"当前导出设备不能执行所选补帧后端，未替换后端或降低倍率";break;
         }
         if(options.fg){
@@ -186,8 +194,23 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         auto freePacket=[](AVPacket* p){av_packet_free(&p);};
         std::unique_ptr<AVPacket,decltype(freePacket)> pendingVideo(av_packet_alloc(),freePacket);
         if(!pendingVideo)break;
+        auto writeHeaderIfReady=[&](){
+            if(headerWritten)return true;
+            if(!encoder)return false;
+            const auto headers=encoder->headers();
+            if(headers.empty())return false;
+            av_freep(&cp->extradata);cp->extradata_size=0;
+            cp->extradata=static_cast<uint8_t*>(av_mallocz(headers.size()+AV_INPUT_BUFFER_PADDING_SIZE));
+            if(!cp->extradata){failureReason=L"分配编码器参数集内存失败";return false;}
+            memcpy(cp->extradata,headers.data(),headers.size());cp->extradata_size=int(headers.size());
+            const int rc=avformat_write_header(mux,nullptr);
+            if(rc<0)return failAv(L"写入封装文件头",rc);
+            headerWritten=true;
+            return true;
+        };
         auto flushVideo=[&](int64_t endUs){
             auto* pkt=pendingVideo.get();if(!pkt->size)return true;
+            if(!headerWritten)return false;
             pkt->duration=std::max<int64_t>(1,endUs-pkt->pts);
             audioEndSeconds=(pkt->pts+pkt->duration)/1000000.0;
             av_packet_rescale_ts(pkt,mediaTimeBase,videoStream->time_base);
@@ -196,7 +219,10 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             ++written;return writeAudioUntil(audioEndSeconds);
         };
         auto writer=[&](const uint8_t* bytes,size_t size,int64_t pts,bool key){
-            if(!headerWritten)return false;
+            if(!headerWritten&&!writeHeaderIfReady()){
+                if(failureReason.empty())failureReason=L"编码器未输出视频参数集（SPS/PPS）";
+                return false;
+            }
             if(timestamps.empty()||timestamps.front().first!=pts){failureReason=L"编码器返回了未知帧序号";return false;}
             const auto timeUs=timestamps.front().second;timestamps.pop_front();
             if(!flushVideo(timeUs))return false;
@@ -217,11 +243,13 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
         }
         encoderName=encoder->describe();
         veyra::log::info("export",std::format("encoder={} codec={} rateControl={} bitrateMbps={} rate={}/{}",std::string(sink::encoderBackendName(encoder->backend())),hevc?"HEVC":"H264",std::string(sink::exportRateControlName(encoderConfig.rateControl)),encoderConfig.bitrateMbps,rate.num,rate.den));
-        auto headers=encoder->headers();cp->extradata=static_cast<uint8_t*>(av_mallocz(headers.size()+AV_INPUT_BUFFER_PADDING_SIZE));if(!cp->extradata)break;memcpy(cp->extradata,headers.data(),headers.size());cp->extradata_size=int(headers.size());
         int muxResult=avio_open(&mux->pb,utf8(partial).c_str(),AVIO_FLAG_WRITE);
         if(muxResult<0){failAv(L"创建输出文件",muxResult);break;}
-        muxResult=avformat_write_header(mux,nullptr);
-        if(muxResult<0){failAv(L"写入封装文件头",muxResult);break;}headerWritten=true;
+        if(!encoder->headers().empty()){
+            if(!writeHeaderIfReady())break;
+        }else{
+            veyra::log::info("export","encoder deferred sequence header; will write mux header before first encoded packet");
+        }
         uint64_t sourceCount=0,generatedCount=0,holdCount=0;int64_t outputIndex=0;bool error=false;std::shared_ptr<pipeline::FrameLease> lastReal;
         double previousPts=0;int64_t lastOutputUs=-1;ContinuousTimeline timeline;
         uint64_t slowFrames=0;
@@ -367,7 +395,7 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             deviceLost=true;
             failureReason=std::format(L"显卡驱动在第 {} 帧卡死并被系统重置（0x{:X}）。40 系显卡开社区版 NR 时偶发；可关闭 NR、把 NR 内部分辨率调低或换光流后重试",sourceCount+1,removedReason);
         }
-        if(deviceLost&&!cancel&&resume&&(written>0||pendingVideo->size)){
+        if(deviceLost&&!cancel&&resume&&headerWritten&&(written>0||pendingVideo->size)){
             // Close what the encoder already returned into a valid file; the lost device is
             // not asked to drain. The next part starts half a frame after the last written
             // frame, so the following source frame is neither repeated nor lost to rounding.
@@ -391,6 +419,7 @@ bool exportVideo(const std::wstring& input,const std::wstring& output,PlayerOpti
             sourceCount,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pipelineStart).count(),completionWaitMs,asyncNvenc?"async":"serial",fenceEvents,maxInFlight));
         const int64_t estimatedEnd=lastOutputUs+std::max<int64_t>(1,int64_t(std::llround(sourceInterval*1000000/multiplier)));
         const int64_t finalEnd=requestedEnd>0?std::min(estimatedEnd,int64_t(std::llround((requestedEnd-videoOriginSeconds)*1000000))):estimatedEnd;
+        if(!headerWritten){if(failureReason.empty())failureReason=L"编码器未输出视频参数集（SPS/PPS）";break;}
         if(!flushVideo(finalEnd))break;
         if(!writeAudioUntil(audioEndSeconds,true))break;
         progress(.995,L"正在收尾：写入封装索引");

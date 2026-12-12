@@ -47,9 +47,107 @@ ColumnLayout {
             hint: veyra.aspectMode === 1 ? qsTr("原始 = 一个输出像素对一个屏幕像素") : veyra.aspectMode === 2 ? qsTr("填满窗口，超出部分裁掉") : ""
             VSelect {
                 objectName: "display-aspect"
-                options: [{ id: "0", label: qsTr("适应") }, { id: "1", label: qsTr("原始像素") }, { id: "2", label: qsTr("填充裁切") }, { id: "3", label: qsTr("拉伸铺满") }, { id: "4", label: "16:9" }, { id: "5", label: "4:3" }, { id: "6", label: "21:9" }]
-                value: options[veyra.aspectMode].label
+                options: [{ id: "0", label: qsTr("适应") }, { id: "1", label: qsTr("原始像素") }, { id: "2", label: qsTr("填充裁切") }, { id: "3", label: qsTr("拉伸铺满") }, { id: "4", label: "16:9" }, { id: "5", label: "4:3" }, { id: "6", label: "21:9" }, { id: "7", label: qsTr("自适应超宽屏") }]
+                value: options[veyra.aspectMode]?.label ?? options[0].label
                 onPicked: id => veyra.aspectMode = Number(id)
+            }
+        }
+        VRow {
+            visible: veyra.aspectMode === 7
+            label: qsTr("中心保形")
+            hint: qsTr("窗口比片源宽时，让边缘承担更多横向拉伸。")
+            value: veyra.adaptivePreservation + "%"
+            VSlider {
+                objectName: "adaptive-preservation"
+                implicitWidth: 120
+                valueFromModel: true
+                resettable: true
+                defaultValue: 87
+                from: 0
+                to: 100
+                stepSize: 1
+                value: veyra.adaptivePreservation
+                onMoved: value => veyra.adaptivePreservation = Math.round(value)
+            }
+        }
+        VRow {
+            visible: veyra.aspectMode === 7
+            label: qsTr("超宽屏缩放")
+            value: veyra.adaptiveZoom + "%"
+            VSlider {
+                objectName: "adaptive-zoom"
+                implicitWidth: 120
+                valueFromModel: true
+                resettable: true
+                defaultValue: 0
+                from: 0
+                to: 15
+                stepSize: 1
+                value: veyra.adaptiveZoom
+                onMoved: value => veyra.adaptiveZoom = Math.round(value)
+            }
+        }
+        VRow {
+            label: qsTr("送显画面缩放")
+            hint: qsTr("默认高质量（Lanczos-2 AA 抗混叠），全屏与缩放画面更锐利；显卡吃紧时可切「省性能」使用双线性缩放")
+            hintBelow: true
+            VSeg {
+                objectName: "display-present-scaling"
+                options: [{ id: "high", label: qsTr("高质量（默认）") }, { id: "fast", label: qsTr("省性能") }]
+                current: (veyra.preferences.presentScaling || "high") === "fast" ? "fast" : "high"
+                onPicked: id => veyra.setPreference("presentScaling", id)
+            }
+        }
+        VRow {
+            label: qsTr("画面缩放与去黑边")
+            hint: qsTr("快速裁掉采集黑边或电影黑边，也可下方精细缩放与微调居中")
+            hintBelow: true
+            Flow {
+                Layout.fillWidth: true
+                spacing: 6
+                VButton { text: qsTr("重置"); ghost: true; onClicked: veyra.applyQuickCropPreset("reset") }
+                VButton { text: qsTr("去 2% 边"); ghost: true; onClicked: veyra.applyQuickCropPreset("overscan2") }
+                VButton { text: qsTr("去 5% 边"); ghost: true; onClicked: veyra.applyQuickCropPreset("overscan5") }
+                VButton { text: qsTr("16:9 铺满"); ghost: true; onClicked: veyra.applyQuickCropPreset("fill16x9") }
+                VButton { text: qsTr("21:9 铺满"); ghost: true; onClicked: veyra.applyQuickCropPreset("fill21x9") }
+            }
+        }
+        VRow {
+            label: qsTr("画面缩放倍率")
+            value: Math.round((veyra.viewZoom || 1) * 100) + "%"
+            VSlider {
+                objectName: "display-view-zoom"
+                implicitWidth: 120
+                valueFromModel: true
+                resettable: true
+                defaultValue: 1.0
+                from: 0.5; to: 3.0; stepSize: 0.01
+                value: veyra.viewZoom || 1.0
+                onMoved: value => veyra.viewZoom = value
+            }
+        }
+        VRow {
+            visible: Math.abs((veyra.viewZoom || 1.0) - 1.0) > 0.005
+            label: qsTr("水平 / 垂直偏移")
+            value: Math.round((veyra.viewPanX ?? 0.5) * 100) + "% / " + Math.round((veyra.viewPanY ?? 0.5) * 100) + "%"
+            RowLayout {
+                spacing: 6
+                VSlider {
+                    objectName: "display-view-panx"
+                    implicitWidth: 62
+                    valueFromModel: true; resettable: true; defaultValue: 0.5
+                    from: 0.0; to: 1.0; stepSize: 0.01
+                    value: veyra.viewPanX ?? 0.5
+                    onMoved: value => veyra.viewPanX = value
+                }
+                VSlider {
+                    objectName: "display-view-pany"
+                    implicitWidth: 62
+                    valueFromModel: true; resettable: true; defaultValue: 0.5
+                    from: 0.0; to: 1.0; stepSize: 0.01
+                    value: veyra.viewPanY ?? 0.5
+                    onMoved: value => veyra.viewPanY = value
+                }
             }
         }
         VRow {
@@ -63,8 +161,48 @@ ColumnLayout {
         }
         VRow {
             label: qsTr("HDR 输出格式")
-            hint: qsTr("补帧路径固定 HDR10；需要 Windows HDR 开启")
-            VSeg { objectName: "display-hdr-output"; options: [{id:"0",label:"HDR10"},{id:"1",label:qsTr("scRGB 浮点")}]; current: String(veyra.hdrOutputMode); onPicked: id => veyra.hdrOutputMode = Number(id) }
+            hint: qsTr("HDR10（推荐，兼容全部补帧）；高精度浮点仅用于无补帧的精细调色，均需开启 Windows HDR")
+            VSeg { objectName: "display-hdr-output"; options: [{id:"0",label:"HDR10"},{id:"1",label:qsTr("高精度浮点")}]; current: String(veyra.hdrOutputMode); onPicked: id => veyra.hdrOutputMode = Number(id) }
+        }
+        VRow {
+            label: qsTr("全屏自动开启系统 HDR")
+            hint: qsTr("全屏播放 HDR 片源（或开启 RTX Video HDR）时自动开启 Windows HDR，退出全屏后恢复")
+            VSwitch {
+                objectName: "display-auto-windows-hdr"
+                checked: veyra.preferences.autoWindowsHdr === true
+                onToggled: checked => veyra.setPreference("autoWindowsHdr", checked)
+            }
+        }
+        // HLG 自动识别（默认关闭）：issue #350。
+        // HLG auto-detect (off by default, issue #350).
+        VRow {
+            objectName: "display-iptv-hlg"
+            label: qsTr("HLG 自动识别")
+            hint: qsTr("有些 IPTV 4K 频道是 HLG 却未在码流声明。「打开」按 HLG 处理 10 位以上的无声明流，SDR 片源会变暗，关掉即可；「扩展」再接受运营商转码的 8 位流（画面发白那种），暗部可能有色带。改后需重开片源。")
+            hintBelow: true
+            VSeg {
+                objectName: "iptv-hlg-mode"
+                options: [{ id: "0", label: qsTr("关闭", "off") },
+                          { id: "1", label: qsTr("打开", "on") },
+                          { id: "2", label: qsTr("扩展") }]
+                current: String(veyra.iptvHlgMode)
+                onPicked: id => veyra.iptvHlgMode = Number(id)
+            }
+        }
+        // Read-only: what the running source resolved to.
+        VRow {
+            objectName: "display-color-source"
+            visible: veyra.fileColorSource !== "unknown" && veyra.fileColorSource !== ""
+            label: qsTr("当前颜色判定来源")
+            hint: {
+                var src = veyra.fileColorSource
+                return src === "vui" ? qsTr("流内声明（VUI）——这是最可靠的依据，无需改动开关")
+                     : src === "iptv-hlg" ? qsTr("无声明，已按本页开关推断为 HLG")
+                     : src === "manual" ? qsTr("手动指定")
+                     : src === "sei" ? qsTr("SEI 声明")
+                     : qsTr("无声明，按默认推断为 SDR——如果是 IPTV 的 HLG 频道，请打开上面的开关")
+            }
+            hintBelow: true
         }
 
                 // HDR 亮度曲线: a static curve. Unlike a plain exposure the
@@ -602,7 +740,8 @@ ColumnLayout {
                             text: qsTr("清除记忆")
                             ghost: true
                             enabled: veyra.hdrDisplayProfileCount > 0
-                            onClicked: veyra.forgetHdrDisplayProfiles()
+                            onClicked: hdrForgetConfirm.ask(qsTr("清除 %1 台显示设备的曲线记忆？").arg(veyra.hdrDisplayProfileCount),
+                                qsTr("记住的曲线配置会被删除，无法撤销。"), qsTr("清除"), () => veyra.forgetHdrDisplayProfiles())
                         }
                     }
                     VRow {
@@ -638,7 +777,19 @@ ColumnLayout {
                             text: qsTr("清除")
                             ghost: true
                             enabled: veyra.hdrTitleCount > 0
-                            onClicked: veyra.forgetHdrTitles()
+                            onClicked: hdrForgetConfirm.ask(qsTr("清除 %1 部影片的曲线记忆？").arg(veyra.hdrTitleCount),
+                                qsTr("记住的曲线配置会被删除，无法撤销。"), qsTr("清除"), () => veyra.forgetHdrTitles())
+                        }
+                    }
+                    // The hidden holder keeps the box out of this layout until it
+                    // is reparented over the whole window.
+                    Item {
+                        visible: false
+                        VConfirm {
+                            id: hdrForgetConfirm
+                            objectName: "hdr-forget-confirm"
+                            parent: displayCol.Window.window ? displayCol.Window.window.contentItem : null
+                            glyph: "trash"
                         }
                     }
                     }
@@ -651,6 +802,7 @@ ColumnLayout {
                     Layout.topMargin: 12
                     glyph: "sun"
                     hue: "#A88BF0"
+                    enabledSwitch: false
                     title: qsTr("杜比视界 / HDR10+ 设置")
                     summary: {
                         const d = veyra.hdrSourceInfo;
@@ -771,17 +923,31 @@ ColumnLayout {
             value: veyra.submitFpsKnown ? veyra.submitFps.toFixed(2) : qsTr("未测量")
         }
         VRow {
+            label: qsTr("真实上屏帧率")
+            hint: veyra.scanoutFpsHint
+            value: veyra.scanoutFpsKnown ? veyra.scanoutFps.toFixed(2) : "—"
+        }
+        VRow {
             label: qsTr("1% low")
-            hint: qsTr("最近 10 秒里最慢的 1% 提交间隔折算的帧率，和 RTSS 等叠加工具的算法相同")
-            value: veyra.submitLowFpsKnown ? veyra.submitLowFps.toFixed(2) : "—"
+            hint: veyra.scanoutLowFpsHint
+            value: veyra.scanoutLowFpsKnown ? veyra.scanoutLowFps.toFixed(2) : "—"
+        }
+        VRow {
+            visible: veyra.scanoutStatsActive
+            label: qsTr("上屏丢帧 / 重复")
+            value: veyra.scanoutDrops >= 0 && veyra.scanoutRepeats >= 0
+                ? qsTr("丢帧 %1 · 重复 %2").arg(Math.round(veyra.scanoutDrops)).arg(Math.round(veyra.scanoutRepeats))
+                : qsTr("未测量")
         }
         VRow {
             label: qsTr("晚点 P95")
-            value: veyra.lateP95Ms.toFixed(2) + " ms"
+            // Both start at 0 with no flag of their own: without measured
+            // submissions "0.00 ms" read as a perfect result.
+            value: veyra.submitFpsKnown ? veyra.lateP95Ms.toFixed(2) + " ms" : qsTr("未测量")
         }
         VRow {
             label: qsTr("调度等待 P95")
-            value: veyra.scheduleP95Ms.toFixed(2) + " ms"
+            value: veyra.submitFpsKnown ? veyra.scheduleP95Ms.toFixed(2) + " ms" : qsTr("未测量")
         }
     }
 }

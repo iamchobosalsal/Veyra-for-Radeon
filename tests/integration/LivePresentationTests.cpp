@@ -21,8 +21,11 @@ __declspec(noinline) int providerRecovery(const wchar_t* input,const wchar_t* ou
     std::filesystem::create_directories(output);
     Logger::instance().openFile((std::filesystem::path(output)/L"engine.log").wstring());
     Logger::instance().setConsoleEnabled(false);
-    const bool vfg=mode==L"--vfg-provider-recovery";
+    const bool ada=mode==L"--vfg-ada-recovery";
+    const bool cached=mode==L"--vfg-ada-cache";
+    const bool vfg=mode==L"--vfg-provider-recovery"||ada||cached;
     const bool xess=mode==L"--amd-xess-capture";
+    const bool amdHdr=mode==L"--amd-hdr-chain";
     if(!vfg){
         gfx::ComPtr<IDXGIFactory1> factory;
         if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return 2;
@@ -56,8 +59,21 @@ __declspec(noinline) int providerRecovery(const wchar_t* input,const wchar_t* ou
             initial.fgMotion=engine::MotionSource::Zero;
             initial.srMotion=engine::MotionSource::Zero;
         }
+        if(amdHdr){
+            initial.color.enabled=true;
+            initial.antiAlias.enabled=true;
+            initial.antiAlias.method=engine::AntiAliasMethod::Smaa;
+            initial.antiAlias.quality=2;
+            initial.opticalFlowBackend=engine::OpticalFlowBackend::AmdFidelityFx;
+            initial.amdFlowHalfResolution=true;
+            initial.srMotion=engine::MotionSource::OpticalFlow;
+            initial.sr=true;
+            initial.srTarget=pipeline::SrTarget::Qhd;
+            initial.frameGenerationBackend=engine::FrameGenerationBackend::AmdFrc;
+            initial.multiplier=2;
+        }
         auto options=engine::PlayerOptions::from(initial);
-        options.captureReplayForTest=true;
+        options.captureReplayForTest=!amdHdr;
         const auto until=[&](auto predicate,int seconds){
             const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);
             while(std::chrono::steady_clock::now()<deadline){
@@ -72,10 +88,31 @@ __declspec(noinline) int providerRecovery(const wchar_t* input,const wchar_t* ou
         const auto stop=[&]{engine.stop();return until([&](const auto&){return engine.idle();},10);};
         if(vfg){
             SetEnvironmentVariableW(L"VEYRA_TEST_VFG_PRIVATE_CONTEXT",L"1");
-            SetEnvironmentVariableW(L"VEYRA_TEST_VFG_REJECT_RUN",L"55");
+            if(!cached)SetEnvironmentVariableW(ada?L"VEYRA_TEST_VFG_ADA_FAULT_RUN":L"VEYRA_TEST_VFG_REJECT_RUN",L"55");
         }
         engine.open(window,input,options);
-        if(vfg){
+        if(ada||cached){
+            const bool first=cached||until([](const auto& s){return s.fgActive&&s.applied.vfgQuality==1&&s.generated>8;},22);
+            const bool low=first&&until([](const auto& s){
+                return s.running&&s.fgActive&&s.applied.vfgQuality==0&&s.frames>70&&
+                    s.backendWarning.find(L"VFG")!=std::wstring::npos&&s.metrics.flow.counters.generatedPresented>8;
+            },24);
+            SetEnvironmentVariableW(L"VEYRA_TEST_VFG_ADA_FAULT_RUN",nullptr);
+            bool dlss=false;
+            if(low&&!cached){
+                auto next=engine.snapshot().desired;
+                next.frameGenerationBackend=engine::FrameGenerationBackend::Dlss;
+                // This test measures process recovery. Optical flow work is not
+                // needed to validate that DLSSG can create and present after VFG.
+                next.fgMotion=engine::MotionSource::Zero;
+                dlss=engine.requestSettings(next)&&until([](const auto& s){
+                    return s.fgActive&&s.applied.frameGenerationBackend==engine::FrameGenerationBackend::Dlss&&
+                           s.metrics.flow.counters.generatedPresented>8;
+                },25);
+            }
+            std::cout<<"VFG_ADA_RECOVERY cached="<<cached<<" first="<<first<<" low="<<low<<" dlss="<<dlss<<'\n';
+            ok=low&&(dlss||cached);
+        }else if(vfg){
             ok=until([](const auto& s){return s.fgActive&&s.generated>8;},25);
             ok=ok&&until([](const auto& s){return s.running&&!s.fgActive&&s.frames>70;},25);
             SetEnvironmentVariableW(L"VEYRA_TEST_VFG_REJECT_RUN",nullptr);
@@ -85,6 +122,19 @@ __declspec(noinline) int providerRecovery(const wchar_t* input,const wchar_t* ou
                 ok=until([](const auto& s){return s.fgActive&&s.applied.vfgQuality==1&&s.generated>100;},30);
             }
             std::cout<<"VFG_RECOVERY reconstructedPrivateContext="<<ok<<'\n';
+        }else if(amdHdr){
+            ok=until([](const auto& s){
+                return s.srActive&&s.fgActive&&s.colorStatus.find(L"HDR10 / PQ")!=std::wstring::npos&&
+                    s.metrics.resolution.output==pipeline::Extent{2560,1440}&&
+                    s.metrics.flow.counters.generatedPresented>=12;
+            },40);
+            const auto s=engine.snapshot();
+            const auto output=s.metrics.resolution.output;
+            const auto flow=s.metrics.resolution.flow;
+            std::cout<<"AMD_HDR_CHAIN pass="<<ok<<" output="<<output.width<<'x'<<output.height
+                     <<" flow="<<flow.width<<'x'<<flow.height<<" sr="<<s.srActive<<" fg="<<s.fgActive
+                     <<" generatedPresented="<<s.metrics.flow.counters.generatedPresented<<'\n';
+            std::wcout<<s.colorStatus<<L" / "<<s.backendWarning<<L'\n';
         }else if(xess){
             ok=until([](const auto& s){return s.fgActive&&s.metrics.flow.counters.xessSdkGenerated>=450;},90);
             const auto s=engine.snapshot();
@@ -224,28 +274,86 @@ __declspec(noinline) static int runContentCadenceReplay(engine::EngineController
     std::unique_ptr<engine::PlayerSnapshot> start,end;
     const bool started=pumpUntil([&]{start.reset(new engine::PlayerSnapshot(engine.snapshot()));return start->frames>30&&(!fg||start->fgActive)&&(!requireNr||start->nrActive)&&(!requireSr||start->srActive);},25s);
     std::cout<<(started?"PASS ":"FAIL ")<<(fg?"replay starts with frame generation":"replay starts without frame generation")<<std::endl;
+    if(mode==L"half-switch"){
+        bool ok=started;
+        for(auto next:{engine::ContentRate::Capture60To30Original,engine::ContentRate::Capture60To30}){
+            const auto before=std::make_unique<engine::PlayerSnapshot>(engine.snapshot());
+            auto requested=before->applied;
+            requested.content=next;
+            ok=ok&&engine.requestSettings(requested)&&pumpUntil([&]{
+                end=std::make_unique<engine::PlayerSnapshot>(engine.snapshot());
+                return end->applied.content==next&&end->frames>=before->frames+5;
+            },8s);
+            ok=ok&&end&&end->captureHalfRate&&end->applied.revision==before->applied.revision;
+            if(!ok)break;
+        }
+        engine.stop();
+        const bool drained=pumpUntil([&]{return engine.idle();},8s);
+        std::cout<<(ok&&drained?"PASS ":"FAIL ")<<"half-rate switch keeps source, graph revision and half-rate scheduling"<<std::endl;
+        Logger::instance().flush();
+        return ok&&drained?0:1;
+    }
     const auto begin=std::chrono::steady_clock::now();
     wchar_t durationText[16]{};
     const int sampleSeconds=GetEnvironmentVariableW(L"VEYRA_TEST_CADENCE_SECONDS",durationText,16)?std::clamp(_wtoi(durationText),5,75):20;
-    pumpUntil([&]{end.reset(new engine::PlayerSnapshot(engine.snapshot()));return end->failed||std::chrono::steady_clock::now()-begin>=std::chrono::seconds(sampleSeconds);},std::chrono::seconds(sampleSeconds+5));
+    const bool capacityFault=GetEnvironmentVariableW(L"VEYRA_TEST_DXGI_CAPACITY_STALL",nullptr,0)>0;
+    auto lastRealPresent=begin;
+    auto realPresented=start->metrics.flow.counters.realPresented;
+    auto generatedAtLongestGap=start->metrics.flow.counters.generatedPresented;
+    std::chrono::steady_clock::duration maxRealPresentGap{};
+    pumpUntil([&]{
+        end=std::make_unique<engine::PlayerSnapshot>(engine.snapshot());
+        const auto now=std::chrono::steady_clock::now();
+        if(capacityFault&&end->metrics.flow.counters.realPresented>realPresented){
+            if(now-lastRealPresent>maxRealPresentGap){
+                maxRealPresentGap=now-lastRealPresent;
+                generatedAtLongestGap=end->metrics.flow.counters.generatedPresented;
+            }
+            lastRealPresent=now;
+            realPresented=end->metrics.flow.counters.realPresented;
+        }
+        return end->failed||now-begin>=std::chrono::seconds(sampleSeconds);
+    },std::chrono::seconds(sampleSeconds+5));
     std::wcout<<L"DEDUP_RESULT mode="<<mode;
     std::cout<<" frames="<<end->frames-start->frames<<" skipped="<<end->captureRateSkipped-start->captureRateSkipped<<" generated="<<end->generated-start->generated
              <<" contentFps="<<end->contentFps<<" realPresented="<<end->metrics.flow.counters.realPresented-start->metrics.flow.counters.realPresented
              <<" generatedPresented="<<end->metrics.flow.counters.generatedPresented-start->metrics.flow.counters.generatedPresented
+             <<" smartSrActive="<<end->smartSrActive<<" smartSrSettled="<<end->smartSrSettled
+             <<" smartSrExtent="<<end->smartSrWidth<<'x'<<end->smartSrHeight
              <<" fgInvalid="<<end->metrics.flow.counters.fgInvalid-start->metrics.flow.counters.fgInvalid
              <<" submit1PercentLow="<<end->submissionLow1Fps.value_or(0)<<std::endl;
-    const bool ran=started&&!end->failed&&end->frames>start->frames+300;
+    const auto minimumFrames=engine::isCaptureHalfRate(start->applied.content)?sampleSeconds*15:300;
+    const bool ran=started&&!end->failed&&end->frames>start->frames+minimumFrames;
     std::cout<<(ran?"PASS ":"FAIL ")<<"content-cadence replay runs"<<std::endl;
     engine.stop();const bool drained=pumpUntil([&]{return engine.idle();},8s);
     std::cout<<(drained?"PASS ":"FAIL ")<<"content-cadence replay drains"<<std::endl;
     std::ofstream trace(output/"frame-trace.txt",std::ios::binary);trace<<Logger::instance().diagnosticReport();trace.close();
     Logger::instance().flush();
-    return started&&ran&&drained?0:1;
+    bool capacityRecovered=true;
+    if(capacityFault){
+        std::ifstream log(output/"engine.log");
+        bool held=false,rearmed=false,drainedAfterMiss=false;
+        for(std::string line;std::getline(log,line);){
+            held|=line.find("[pacing-test] holding DXGI capacity")!=std::string::npos;
+            drainedAfterMiss|=held&&!rearmed&&line.find("discarding queued frames")!=std::string::npos;
+            rearmed|=held&&line.find("[pacing] recovered live DXGI capacity")!=std::string::npos;
+        }
+        maxRealPresentGap=std::max(maxRealPresentGap,begin+std::chrono::seconds(sampleSeconds)-lastRealPresent);
+        const auto& counters=end->metrics.flow.counters;
+        const auto cancelled=counters.cancelledBeforePresent-start->metrics.flow.counters.cancelledBeforePresent;
+        capacityRecovered=rearmed&&!drainedAfterMiss&&maxRealPresentGap<150ms&&(!fg||counters.generatedPresented>generatedAtLongestGap);
+        std::cout<<(capacityRecovered?"PASS ":"FAIL ")<<"real presents recover early after a missing DXGI notification"
+                 <<" injected="<<held<<" rearmed="<<rearmed<<" drainedAfterMiss="<<drainedAfterMiss
+                 <<" maxGapMs="<<std::chrono::duration<double,std::milli>(maxRealPresentGap).count()
+                 <<" cancelled="<<cancelled<<std::endl;
+    }
+    return started&&ran&&drained&&capacityRecovered?0:1;
 }
 int wmain(int argc,wchar_t**argv){
     if(argc==4){
         const std::wstring_view mode=argv[3];
-        if(mode==L"--vfg-provider-recovery"||mode==L"--amd-xess-capture"||mode==L"--amd-sr-switch")
+        if(mode==L"--vfg-provider-recovery"||mode==L"--vfg-ada-recovery"||mode==L"--vfg-ada-cache"||
+            mode==L"--amd-xess-capture"||mode==L"--amd-sr-switch"||mode==L"--amd-hdr-chain")
             return providerRecovery(argv[1],argv[2],mode);
     }
     if(argc==4&&(wcscmp(argv[3],L"--inactive-effects")==0||wcscmp(argv[3],L"--inactive-effects-node")==0))return inactiveEffectsTest(argv[1],argv[2],wcscmp(argv[3],L"--inactive-effects-node")==0);
@@ -268,6 +376,7 @@ int wmain(int argc,wchar_t**argv){
         source::RemotePlayConnectDesc request;request.request=std::move(*saved);request.request.video={1920,1080,60,80000,remoteplay::Codec::H264};request.decodeMode=source::RemotePlayConnectDesc::DecodeMode::Hardware;
         if(reconnect)SetEnvironmentVariableW(L"VEYRA_TEST_REMOTEPLAY_DISCONNECT_AFTER_FRAMES",cancelReconnect?L"120":L"600");
         if(repeatOutage)SetEnvironmentVariableW(L"VEYRA_TEST_REMOTEPLAY_REPEAT_OUTAGE",L"1");
+        if(!reconnect)SetEnvironmentVariableW(L"VEYRA_TEST_VIDEO_WORK_MS",L"0");
         engine.openRemotePlay(window,std::move(request),options);
         const auto start=std::chrono::steady_clock::now();unsigned overloadSamples=0,overloadTimings=0;double early=-1,late=-1;uint64_t maxGenerated=0;bool failed=false;int lastSecond=-1;
         unsigned recoveryEpisodes=0;bool wasRecovering=false;
@@ -334,7 +443,11 @@ int wmain(int argc,wchar_t**argv){
 #endif
     SetEnvironmentVariableW(L"VEYRA_VERBOSE_FRAME_LOGS",L"1");
     const bool settingsRebuild=argc==4&&wcscmp(argv[3],L"--settings-rebuild")==0;
-    if(!settingsRebuild&&argc!=3&&!(argc==4&&(wcscmp(argv[3],L"--backend-recovery")==0||wcscmp(argv[3],L"--nr-first")==0||wcscmp(argv[3],L"--seek-stress")==0||wcscmp(argv[3],L"--half-rate")==0||wcscmp(argv[3],L"--overload")==0||wcscmp(argv[3],L"--file-overload")==0||wcscmp(argv[3],L"--source-gap")==0||wcscmp(argv[3],L"--file-endpoint")==0||wcscmp(argv[3],L"--file-continuity")==0||wcscmp(argv[3],L"--file-fg-recovery")==0||wcscmp(argv[3],L"--reset-rollback")==0||std::wstring(argv[3]).rfind(L"--dedup-",0)==0)))return 2;SetProcessDPIAware();CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    const bool captureRelease=argc==4&&wcscmp(argv[3],L"--capture-release")==0;
+    const bool captureDriverExit=argc==4&&wcscmp(argv[3],L"--capture-driver-exit")==0;
+    const bool captureDriverWait=captureDriverExit||(argc==4&&wcscmp(argv[3],L"--capture-driver-wait")==0);
+    const bool captureNoVideo=captureRelease||captureDriverWait||(argc==4&&wcscmp(argv[3],L"--capture-no-video")==0);
+    if(!settingsRebuild&&!captureNoVideo&&argc!=3&&!(argc==4&&(wcscmp(argv[3],L"--backend-recovery")==0||wcscmp(argv[3],L"--nr-first")==0||wcscmp(argv[3],L"--seek-stress")==0||wcscmp(argv[3],L"--half-rate")==0||wcscmp(argv[3],L"--overload")==0||wcscmp(argv[3],L"--file-overload")==0||wcscmp(argv[3],L"--source-gap")==0||wcscmp(argv[3],L"--file-endpoint")==0||wcscmp(argv[3],L"--file-continuity")==0||wcscmp(argv[3],L"--file-fg-recovery")==0||wcscmp(argv[3],L"--reset-rollback")==0||std::wstring(argv[3]).rfind(L"--dedup-",0)==0)))return 2;SetProcessDPIAware();CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     std::filesystem::create_directories(argv[2]);Logger::instance().startAsync();Logger::instance().openFile((std::filesystem::path(argv[2])/"engine.log").wstring());Logger::instance().setConsoleEnabled(false);
     HWND window=CreateWindowExW(0,L"STATIC",L"Live scheduler replay",WS_POPUP,0,0,960,540,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     if(!window)return 3;engine::EngineController engine;engine::PlayerOptions options;options.nr=false;options.fg=false;options.captureReplayForTest=true;
@@ -358,7 +471,10 @@ int wmain(int argc,wchar_t**argv){
     const bool fileOverload=argc==4&&wcscmp(argv[3],L"--file-overload")==0;
     const bool fileEndpoint=argc==4&&wcscmp(argv[3],L"--file-endpoint")==0;
     const bool fileRecovery=argc==4&&wcscmp(argv[3],L"--file-fg-recovery")==0;
-    if(fileRecovery){options.captureReplayForTest=false;options.nr=options.fg=true;options.fgMultiplier=2;engine.setVolume(0,true);}
+    if(fileRecovery){
+        options.captureReplayForTest=false;options.nr=options.fg=true;options.fgMultiplier=2;engine.setVolume(0,true);
+        SetEnvironmentVariableW(L"VEYRA_TEST_VIDEO_WORK_MS",L"0");
+    }
     const bool fileContinuity=argc==4&&wcscmp(argv[3],L"--file-continuity")==0;
     if(fileContinuity){options.captureReplayForTest=false;options.nr=options.fg=true;options.realtime=false;options.settings.frameGenerationBackend=engine::FrameGenerationBackend::XeSS;engine.setVolume(0,true);}
     if(fileEndpoint){options.captureReplayForTest=false;SetEnvironmentVariableW(L"VEYRA_TEST_FILE_ENDPOINT_LOSS",L"1");engine.setVolume(0,true);}
@@ -380,21 +496,95 @@ int wmain(int argc,wchar_t**argv){
             engine.requestPresentation(display);
         }
         if(dedupMode.starts_with(L"nr-")){options.nr=true;dedupMode.erase(0,3);}
-        if(dedupMode.starts_with(L"sr-")){options.sr=true;options.settings.videoSrQuality=2;dedupMode.erase(0,3);}
+        if(dedupMode.starts_with(L"sr-")){
+            options.sr=true;options.settings.videoSrQuality=2;dedupMode.erase(0,3);
+            if(dedupMode.starts_with(L"smart-")){options.settings.smartSr=true;dedupMode.erase(0,6);}
+        }
         options.settings.frameGenerationBackend=engine::FrameGenerationBackend::Dlss;
         if(dedupMode.starts_with(L"anr-")){options.settings.frameGenerationBackend=engine::FrameGenerationBackend::Anr;dedupMode.erase(0,4);}
         else if(dedupMode.starts_with(L"vfg-")){options.settings.frameGenerationBackend=engine::FrameGenerationBackend::Vfg;dedupMode.erase(0,4);}
         else if(dedupMode.starts_with(L"xess-")){options.settings.frameGenerationBackend=engine::FrameGenerationBackend::XeSS;dedupMode.erase(0,5);}
         else if(dedupMode.starts_with(L"fsr-")){options.settings.frameGenerationBackend=engine::FrameGenerationBackend::Fsr;dedupMode.erase(0,4);}
-        options.settings.content=dedupMode==L"auto"?engine::ContentRate::Auto:dedupMode==L"half"?engine::ContentRate::Capture60To30:
+        options.settings.content=dedupMode==L"auto"?engine::ContentRate::Auto:
+            dedupMode==L"half"||dedupMode==L"half-switch"?engine::ContentRate::Capture60To30:
+            dedupMode==L"half-original"?engine::ContentRate::Capture60To30Original:
             dedupMode==L"fps30"?engine::ContentRate::Fps30:engine::ContentRate::Transport;
         engine.setVolume(0,true);ShowWindow(window,SW_SHOWNOACTIVATE);
     }
     if(fileOverload){options.captureReplayForTest=false;options.nr=options.sr=options.fg=true;options.realtime=false;options.fgMultiplier=4;options.settings.videoSrQuality=4;}
     int failures=0;auto check=[&](bool pass,const char* s){std::cout<<(pass?"PASS ":"FAIL ")<<s<<std::endl;if(!pass)++failures;};
     auto until=[&](auto predicate,int seconds=8){auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(seconds);while(std::chrono::steady_clock::now()<deadline){MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}auto s=engine.snapshot();if(s.failed){std::wcerr<<s.status<<'\n';return false;}if(predicate(s))return true;std::this_thread::sleep_for(5ms);}return false;};
+    if(captureNoVideo)SetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_CAPTURE_NO_VIDEO",L"1");
+    if(captureRelease)SetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_CAPTURE_RELEASE",L"1");
+    if(captureDriverWait)SetEnvironmentVariableW(L"VEYRA_TEST_REPLAY_CAPTURE_DRIVER_WAIT",L"1");
     engine.open(window,argv[1],options);
-    if(dedupRun){const int result=runContentCadenceReplay(engine,dedupMode,!dedupNoFg,argv[2],options.nr,options.sr);DestroyWindow(window);CoUninitialize();return result;}
+    if(captureDriverWait){
+        check(until([](const auto& s){return s.frames>=120&&s.captureRecovering&&s.captureReconnectAttempts==1;},25),
+              "the capture reconnect attempt starts after the replay stops delivering frames");
+        const auto logPath=std::filesystem::path(argv[2])/"engine.log";
+        const auto entered=[&]{
+            Logger::instance().flush();
+            std::ifstream log(logPath);
+            std::string line;
+            while(std::getline(log,line))
+                if(line.find("driver operation entered an indefinite wait")!=std::string::npos)return true;
+            return false;
+        };
+        check(until([&](const auto&){return entered();},5),"capture worker is blocked on the injected operation");
+        if(captureDriverExit){
+            std::cout<<"exiting with an active blocked capture reconnect"<<std::endl;
+            return failures?1:0; // EngineController must shut down without an explicit Stop.
+        }
+        const auto stopStarted=std::chrono::steady_clock::now();
+        engine.stop();
+        check(until([&](const auto& s){return engine.idle()&&!s.running&&!s.captureRecovering;},2),
+              "stop completes with the driver operation still blocked");
+        std::cout<<"captureStopMs="<<std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-stopStarted).count()<<std::endl;
+
+        // A retired capture graph must not hold the playback owner when the
+        // user opens a file. Returning from main also exercises normal exit.
+        options.captureReplayForTest=false;
+        engine.open(window,argv[1],options);
+        check(until([](const auto& s){return !s.capture&&s.frames>=20;},10),
+              "ordinary file playback advances while the old capture driver is blocked");
+        engine.stop();
+        check(until([&](const auto&){return engine.idle();},2),"file playback stops before normal shutdown");
+        DestroyWindow(window);
+        CoUninitialize();
+        return failures?1:0;
+    }
+    if(captureNoVideo){
+        bool recovering=false, startConfirmed=false;
+        auto lastAttempt=0u;
+        const auto deadline=std::chrono::steady_clock::now()+75s;
+        while(std::chrono::steady_clock::now()<deadline){
+            MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
+            const auto snap=engine.snapshot();
+            startConfirmed|=snap.frames>=120;
+            recovering|=snap.captureRecovering;
+            lastAttempt=std::max(lastAttempt,snap.captureReconnectAttempts);
+            if(snap.failed)break;
+            std::this_thread::sleep_for(20ms);
+        }
+        const auto end=engine.snapshot();
+        check(startConfirmed,"video was presented before the injected disconnect");
+        check(recovering&&lastAttempt==(captureRelease?3u:5u),"no-frame reopen count matches the recovery policy");
+        const bool correctStatus=captureRelease?end.status.starts_with(L"重新打开采集设备后仍没有画面"):
+                                               end.status.starts_with(L"自动重连已停止");
+        check(end.failed&&!end.captureRecovering&&correctStatus
+              &&end.status.find(L"USB 3")!=std::wstring::npos,"recovery stops and leaves a manual retry with USB details");
+        engine.stop();
+        DestroyWindow(window);CoUninitialize();
+        return failures?1:0;
+    }
+    if(dedupRun){
+        const int result=runContentCadenceReplay(engine,dedupMode,!dedupNoFg,argv[2],options.nr,options.sr);
+        // The player's shutdown watchdog can exit with status 0 if the engine
+        // is still blocked. The replay has already flushed its failure log.
+        if(result&&!engine.idle())TerminateProcess(GetCurrentProcess(),static_cast<UINT>(result));
+        DestroyWindow(window);CoUninitialize();return result;
+    }
     if(settingsRebuild){
         check(until([](const auto& s){return s.frames>20&&s.nrActive&&s.fgActive;},30),"original NR 1080p and DLSS 2X start on the actual video");
         for(unsigned round=0;round<8&&!failures;++round){
@@ -640,10 +830,15 @@ int wmain(int argc,wchar_t**argv){
     check(engine.snapshot().fps==0,"paused FPS is zero rather than a retained session average");
     settings=engine.snapshot().desired;settings.audioOffsetMs=90;engine.requestSettings(settings);
     check(until([&](const auto& s){return !s.applying&&s.applied.audioOffsetMs==90&&s.applied.revision==liveRevision;}),"audio edit applies while paused without rerunning video");
+    // 2.2.3 beta.2 made NR model scalars (style, intensity...) live: no rebuild, so
+    // the cached source frame is pushed through the running graph again
+    // (pausedFrameRefreshes) instead of being re-read by a rebuilt graph.
+    const auto refreshesBeforePausedEdit=engine.snapshot().pausedFrameRefreshes;
     settings=engine.snapshot().desired;settings.model.style=1;engine.requestSettings(settings);
     check(until([](const auto& s){return s.applied.model.style==1&&!s.applying;}),"settings apply while paused");
     check(until([](const auto& s){return s.metrics.flow.reset.settingsRevision==s.applied.revision&&s.metrics.flow.reset.outcome==diagnostics::ResetOutcome::Completed;}),"paused cached preview reset observes its actual GPU completion");
     const auto pausedRevision=engine.snapshot().applied.revision;
+    const bool pausedRefreshedInPlace=until([&](const auto& s){return s.pausedFrameRefreshes>refreshesBeforePausedEdit;});
     engine.pause(false);const auto before=engine.snapshot().frames;check(until([&](const auto& s){return s.frames>=before+8&&s.metrics.submitted>0;}),"resume resets history and restarts bounded presentation");
     settings=engine.snapshot().desired;settings.multiplier=4;engine.requestSettings(settings);
     check(until([](const auto& s){return s.applied.multiplier==4&&!s.applying&&s.metrics.submitted>8;}),"4x uses worker without lease overwrite");
@@ -670,7 +865,7 @@ int wmain(int argc,wchar_t**argv){
         if(line.find("cached=true revision="+std::to_string(liveRevision)+" ")!=std::string::npos)++failures;
     }
     check(liveFresh,"running capture settings process fresh source frame, never cached frame");
-    check(pausedCached,"paused settings retain cached-frame preview");
+    check(pausedCached||pausedRefreshedInPlace,"paused settings retain cached-frame preview");
     const auto report=Logger::instance().diagnosticReport();
     check(report.find("event=Submitted")!=std::string::npos&&report.find("event=Ready")!=std::string::npos&&
         report.find("event=Present")!=std::string::npos&&report.find("event=Gpu")!=std::string::npos&&report.find("event=Reset")!=std::string::npos,

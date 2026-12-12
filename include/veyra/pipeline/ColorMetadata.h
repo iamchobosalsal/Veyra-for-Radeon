@@ -31,6 +31,8 @@ inline ColorDescription resolveFrameColor(const AVFrame& frame,ColorDescription 
     case AV_PIX_FMT_YUV420P10LE:case AV_PIX_FMT_P010:c.pixelFormat=SourcePixelFormat::P010;break;
     case AV_PIX_FMT_YUV420P:case AV_PIX_FMT_YUVJ420P:c.pixelFormat=SourcePixelFormat::Yuv420P;break;
     case AV_PIX_FMT_YUYV422:c.pixelFormat=SourcePixelFormat::Yuy2;break;
+    case AV_PIX_FMT_Y210LE:c.pixelFormat=SourcePixelFormat::Y210;break;
+    case AV_PIX_FMT_P210LE:c.pixelFormat=SourcePixelFormat::P210;break;
     case AV_PIX_FMT_BGRA:case AV_PIX_FMT_BGR0:
         if(c.pixelFormat!=SourcePixelFormat::V210&&c.pixelFormat!=SourcePixelFormat::Rgb10xLE)c.pixelFormat=SourcePixelFormat::Bgra8;
         break;
@@ -70,19 +72,20 @@ inline ColorDescription resolveFrameColor(const AVFrame& frame,ColorDescription 
         // Keep the same transfer when a downstream GPU upload resolves this frame again.
         c.transfer=c.dolbyVisionP84?TransferFunction::HLG:TransferFunction::PQ;
         c.transferAssumed=false;
+        c.colorSource=ColorSource::Vui;
         break;
-    case AVCOL_TRC_ARIB_STD_B67:c.transfer=TransferFunction::HLG;c.transferAssumed=false;break;
-    case AVCOL_TRC_BT709:case AVCOL_TRC_SMPTE170M:c.transfer=TransferFunction::BT709;c.transferAssumed=false;break;
-    case AVCOL_TRC_IEC61966_2_1:c.transfer=TransferFunction::SRGB;c.transferAssumed=false;break;
-    case AVCOL_TRC_LINEAR:c.transfer=TransferFunction::Linear;c.transferAssumed=false;break;
-    case AVCOL_TRC_BT2020_10:case AVCOL_TRC_BT2020_12:c.transfer=TransferFunction::BT2020_10;c.transferAssumed=false;break;
+    case AVCOL_TRC_ARIB_STD_B67:c.transfer=TransferFunction::HLG;c.transferAssumed=false;c.colorSource=ColorSource::Vui;break;
+    case AVCOL_TRC_BT709:case AVCOL_TRC_SMPTE170M:c.transfer=TransferFunction::BT709;c.transferAssumed=false;c.colorSource=ColorSource::Vui;break;
+    case AVCOL_TRC_IEC61966_2_1:c.transfer=TransferFunction::SRGB;c.transferAssumed=false;c.colorSource=ColorSource::Vui;break;
+    case AVCOL_TRC_LINEAR:c.transfer=TransferFunction::Linear;c.transferAssumed=false;c.colorSource=ColorSource::Vui;break;
+    case AVCOL_TRC_BT2020_10:case AVCOL_TRC_BT2020_12:c.transfer=TransferFunction::BT2020_10;c.transferAssumed=false;c.colorSource=ColorSource::Vui;break;
     default:break;
     }
     // A source's documented fallback is still a resolved contract. Preserve
     // it (and its provenance) unless the frame supplies explicit metadata.
     if(c.range==ColorRange::Unknown){c.range=(rgb||frame.format==AV_PIX_FMT_YUVJ420P||frame.format==AV_PIX_FMT_YUVJ422P||frame.format==AV_PIX_FMT_YUVJ444P)?ColorRange::Full:ColorRange::Limited;c.rangeAssumed=true;}
     if(c.matrix==YuvMatrix::Unknown){c.matrix=rgb||frame.height>=700?YuvMatrix::BT709:YuvMatrix::BT601;c.matrixAssumed=true;}
-    if(c.transfer==TransferFunction::Unknown){c.transfer=rgb?TransferFunction::SRGB:TransferFunction::BT709;c.transferAssumed=true;}
+    if(c.transfer==TransferFunction::Unknown){c.transfer=rgb?TransferFunction::SRGB:TransferFunction::BT709;c.transferAssumed=true;c.colorSource=ColorSource::Fallback;}
     return c;
 }
 // BT.2020 10/12-bit SDR uses the BT.709-compatible OETF. Keep it distinct in

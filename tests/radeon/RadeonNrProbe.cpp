@@ -94,10 +94,10 @@ int run(int argc, wchar_t** argv) {
         ComPtr<IDXGIAdapter1> candidate;
         if(FAILED(factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,IID_PPV_ARGS(&candidate))))break;
         hr(candidate->GetDesc1(&desc),"adapter description");
-        if(pipeline::amdNrProvider(desc.VendorId,desc.Description)!=pipeline::AmdNrProvider::LmxxfRdna4)continue;
+        if(pipeline::amdNrProvider(desc.VendorId,desc.Description,desc.DeviceId)!=pipeline::AmdNrProvider::LmxxfRdna4)continue;
         if(SUCCEEDED(D3D12CreateDevice(candidate.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&device))))hr(candidate.As(&adapter),"adapter3");
     }
-    check(bool(device),"no supported RX 9000 adapter");
+    check(bool(device),"no supported RDNA4 NR adapter");
     std::wcout<<L"NR_ADAPTER "<<desc.Description<<std::endl;
     gfx::requestGpuPriority(gfx::GpuPriority::High);
     wchar_t executable[32768]{};

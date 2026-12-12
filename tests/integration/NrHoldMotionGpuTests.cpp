@@ -221,6 +221,28 @@ int main(int argc, char** argv) { try {
                   error(f.run(current, current, false), current), .001f);
         }
     }
+    // Just over the relative threshold, the new source step is published
+    // immediately but a small alternating NR residual should not pop.
+    {
+        Fixture f(host, 37, 23, 37, 23);
+        auto level = [](float v) { return pixels(37, 23, [=](unsigned, unsigned) {
+            return Pixel{v, v, v, 1.f};
+        }); };
+        f.run(level(.25f), level(.26f), true);
+        auto flat = f.run(level(.257f), level(.267f), false);
+        check("constant correction follows the current source", error(flat, level(.267f)), .001f);
+        // A .010 correction carried onto .25 would be .26. Blending
+        // toward it would undershoot both observations, so clamp at .267.
+        auto reversed = f.run(level(.25f), level(.278f), false);
+        check("reversed step respects the observed bounds", error(reversed, level(.267f)), 0);
+        f.run(level(.25f), level(.26f), true);
+        // Here both steps point up. The rebased prior is .267 and 80%
+        // history predicts .2706, before half precision quantization.
+        auto changed = f.run(level(.257f), level(.285f), false);
+        check("small material variation rolls off above tolerance", error(changed, level(.2706f)), .0006f);
+        auto cut = f.run(level(.62f), level(.59f), false);
+        check("new material publishes immediately", error(cut, level(.59f)), 0);
+    }
     // Tiny source noise should still be held, rather than disabling temporal
     // stabilization everywhere to make the motion assertions pass.
     {

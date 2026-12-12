@@ -28,7 +28,9 @@
 #include <memory>
 #include <string>
 
+#include "veyra/engine/GpuOverlay.h"
 #include "veyra/engine/PresentCapture.h"
+#include "veyra/engine/RecordingHud.h"
 
 namespace veyra::engine {
 
@@ -36,7 +38,8 @@ struct RecordingSettings {
     std::wstring directory;      // output folder (created when missing)
     uint32_t bitrateMbps=0;      // 0: automatic from the picture size and frame rate
     bool hevc=false;             // H.264 unless chosen; HDR always records HEVC 10-bit
-    uint32_t fpsLimit=0;         // 0: every presented frame
+    uint32_t fpsLimit=0;         // VFR limit or CFR target; 0: follow presentation
+    bool cfr=false;              // resample presented frames on the recording clock
     bool audio=true;             // record the sound the player plays
     bool microphone=false;       // record a microphone
     std::wstring microphoneId;   // its endpoint; empty: the default recording device
@@ -48,6 +51,8 @@ struct RecordingSettings {
     // A GPU that refuses them records without them. Media Foundation encoders ignore both.
     uint32_t multipass=0;
     bool psychoAq=false;
+    std::shared_ptr<RecordingHud> gameSubHud; // legacy manual recording HUD
+    bool includeOverlays=false;  // composite post-enhancement captureOverlays (subtitles + GameSub HUD)
     // Instant replay recorder only.
     uint32_t replaySeconds=60;   // how much the buffer keeps
     uint64_t replayMemoryBytes=0;// memory cap; 0: an eighth of the installed memory, 512 MB to 4 GB
@@ -84,6 +89,8 @@ public:
     ~LiveRecorder() override;
     LiveRecorder(const LiveRecorder&)=delete;
     LiveRecorder& operator=(const LiveRecorder&)=delete;
+    // Non-owning pointer to EngineController's captureOverlays_ (outlives LiveRecorder).
+    void setOverlays(OverlayStack* overlays);
 
     // Any thread. Checks the folder; the file opens with the next presented frame.
     // Replay recorder: arms the buffer, or applies new settings to it.
@@ -106,6 +113,7 @@ public:
     void waitIdle(uint32_t timeoutMs);
 
     // PresentCapture: engine thread, inside VideoPresenter::present().
+    bool blocksPrepareAhead() const override;
     bool record(ID3D12GraphicsCommandList* list,const Frame& frame) override;
     void submitted(ID3D12Fence* fence,uint64_t value) override;
     void discarded() override;

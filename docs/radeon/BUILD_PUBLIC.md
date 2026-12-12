@@ -1,8 +1,10 @@
 # Building the Radeon community preview
 
-This is the modified source for `v1.0.4`, extending the Radeon 1.0.3 fork and its upstream Veyra base `671f9e963db63cbd7f912caa35c4caa3e0e60f76`. The original authors retain their copyrights. This snapshot records changes through 2026-12-03. It is not an upstream Veyra release.
+This is the modified source for `v1.0.5`, extending the Radeon 1.0.4 fork and its upstream Veyra 2.2.5 base `4be50a12a51dbb874a9f973ce7451ea610d8d710`. The original authors retain their copyrights. This snapshot records changes through 2026-12-12. It is not an upstream Veyra release.
 
-The source and binary manifests identify the release commit and build outputs. The Radeon SDR NR changes suppress blotches on low-detail surfaces and gently reinforce source edges. The capture preview can present a ready RIFE 2X pair earlier on high-refresh displays. [Radeon 1.0.4 validation](RELEASE_1.0.4_VALIDATION.md)
+The source and binary manifests identify the release commit and build outputs. The Radeon SDR NR changes suppress blotches on low-detail surfaces and gently reinforce source edges. The capture preview can present a ready RIFE 2X pair earlier on high-refresh displays. [Radeon 1.0.5 validation](RELEASE_1.0.5_VALIDATION.md)
+
+The package uses version 1.0.5. The app reports its build version 2.2.5-radeon. See the release source ZIP for the recorded configuration and dependencies. Build the frame analyzer alongside the player. Set VEYRA_ORT_DML_ROOT to the matching ONNX Runtime and DirectML SDK headers for this tree.
 
 ## Dependencies
 
@@ -35,7 +37,7 @@ cmake -S . -B build-radeon -G Ninja `
   -DVEYRA_AMF_SDK_ROOT=C:/deps/AMF-1.5.3/amf/public `
   -DVEYRA_DXC_EXECUTABLE=C:/deps/dxc/bin/x64/dxc.exe `
   -DVEYRA_RADEON_FORK=ON `
-  -DVEYRA_DISPLAY_VERSION=1.0.4 `
+  -DVEYRA_DISPLAY_VERSION=2.2.5-radeon `
   -DVEYRA_UPDATE_INSTALL_ENABLED=OFF `
   -DVEYRA_UPDATE_REPOSITORY= `
   -DVEYRA_UPDATE_PUBLIC_KEY= `
@@ -52,7 +54,7 @@ cmake -S . -B build-radeon -G Ninja `
   -DVEYRA_ENABLE_XBOX=OFF `
   -DVEYRA_ENABLE_LIBDOVI=OFF `
   -DVEYRA_BUILD_VIRTUALCAM_INSTALLER=OFF
-cmake --build build-radeon --target veyra_qml_ui veyra_portable_launcher veyra_update_worker --parallel 2
+cmake --build build-radeon --target veyra_qml_ui veyra_portable_launcher veyra_update_worker veyra_frame_analyzer --parallel 2
 ```
 
 The application target builds its dependent launcher, update worker and shaders. Package its matching `shaders` directory and QML tree together with the executable; do not combine a newly built executable with shaders from another experiment. The paths above are examples; adapt dependency import-library filenames to the development prefixes you built.

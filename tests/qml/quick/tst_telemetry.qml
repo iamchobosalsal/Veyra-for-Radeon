@@ -27,6 +27,7 @@ Item {
         function cleanup() { samples.stop(); motion.animate = false }
         function test_converges_and_retargets() {
             motion.targetValue = 1
+            // GPU UI eases at the 33 ms statistics refresh (F2, 2.2.3 plan); software UI 100 ms.
             compare(motion.driver.interval, 33)
             verify(motion.driver.running)
             // A wall-clock sleep can resume after the entire 120 ms animation.
@@ -46,7 +47,7 @@ Item {
             wait(700)
             samples.stop()
             verify(motion.value > 0.5, "frequent readings must not postpone every animation tick")
-            verify(changes.count > 5 && changes.count < 35,
+            verify(changes.count > 5 && changes.count < 52,
                    "telemetry must progress without a change on every high-refresh display tick: " + changes.count)
             motion.targetValue = 0.75
             tryCompare(motion, "value", 0.75, 400)

@@ -3,6 +3,7 @@
 #include "veyra/engine/EngineController.h"
 #include "veyra/gfx/GpuSchedulingPriority.h"
 #include "veyra/RuntimePaths.h"
+#include "veyra/pipeline/LmxxfNrBackend.h"
 #include <algorithm>
 #include <chrono>
 
@@ -25,7 +26,7 @@ bool PreviewGpuSession::requestAllowed(const EnhancementSettings& settings){
     return settings.validate().empty()&&(settings.nr||settings.sr)&&settings.multiplier==1&&
         currentNrRuntime(settings.nrRuntime)==NrRuntime::Ampere&&settings.activeNrLayerCount()<=1&&!settings.activeAutoNrLayerCount()&&
         !settings.videoHdr.enabled&&!settings.color.enabled&&settings.additionalColorCount==0&&
-        !settings.antiAlias.enabled&&settings.additionalAntiAliasCount==0&&!settings.beautyEnabled()&&
+        !settings.videoDenoiseEnabled&&!settings.antiAlias.enabled&&settings.additionalAntiAliasCount==0&&!settings.beautyEnabled()&&
         // A prewarmed graph is built without the preview-only reuse pass, so it
         // must never be adopted for a session that asked for reuse.
         settings.nrReuse==NrReuseMode::Off&&!settings.exclusion.enabled&&
@@ -41,7 +42,7 @@ bool PreviewGpuSession::computeAllowed(const gfx::AdapterInfo& adapter,const pip
         desc.nrRuntime==NrRuntime::Original&&desc.nrLayersExtent.size()==2&&
         desc.nrLayersExtent[0]==pipeline::Extent{1920,1080}&&desc.nrLayersExtent[1]==pipeline::Extent{1920,1080}&&
         !desc.exclusion.enabled&&!desc.nrBeforeSr&&!desc.runtimeNodeOrder&&!desc.hdrInput&&!desc.hdrOutput&&!desc.videoHdr.enabled&&
-        !desc.color.enabled&&!desc.additionalColorCount&&!desc.antiAliasActive()&&!desc.beautyActive()&&!desc.nrHoldStrength&&desc.nrReuse==NrReuseMode::Off&&
+        !desc.color.enabled&&!desc.additionalColorCount&&!desc.videoDenoiseEnabled&&!desc.antiAliasActive()&&!desc.beautyActive()&&!desc.nrHoldStrength&&desc.nrReuse==NrReuseMode::Off&&
         !desc.nrTemporal&&std::none_of(desc.nrLayersTemporal.begin(),desc.nrLayersTemporal.end(),[](bool enabled){return enabled;})&&
         desc.opticalFlowBackend==OpticalFlowBackend::Nvidia&&desc.enableFg&&
         desc.frameGenerationBackend==FrameGenerationBackend::Dlss&&(desc.fgMultiplier==2||desc.fgMultiplier==3);
@@ -85,6 +86,34 @@ bool PreviewGpuSession::prepare(EnhancementSettings settings,unsigned width,unsi
         width,height,graphBytes,after,budget,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()));
     return true;
 }
+bool PreviewGpuSession::coreRequestAllowed(const EnhancementSettings& settings){
+    return settings.validate().empty()&&
+        (settings.nr||(settings.sr&&rtxVideoSr(settings.videoSrQuality)))&&
+        !(settings.multiplier>1&&settings.frameGenerationBackend==FrameGenerationBackend::Dlss);
+}
+bool PreviewGpuSession::prepareCore(EnhancementSettings settings,unsigned width,unsigned height){
+    if(!coreRequestAllowed(settings)||!pipeline::Extent{width,height}.valid())return false;
+    const auto start=std::chrono::steady_clock::now();
+    if(!initialize()||!context.adapter().isNvidia||
+        ngx::FgCompatibilitySession::requested(context.adapter().vendorId,context.adapter().deviceId))return false;
+    // Only the runtime identity is needed for the device core. The next
+    // playback graph still compiles its own settings, dimensions and effects.
+    pipeline::EnhanceGraphDesc desc;
+    desc.sourceWidth=desc.workWidth=width;
+    desc.sourceHeight=desc.workHeight=height;
+    desc.enableNr=true;
+    desc.enableFg=false;
+    desc.nrRuntime=currentNrRuntime(settings.nrRuntime);
+    desc.runtimeAbsPath=runtime::localRuntimeDirectory().wstring();
+    desc.ngxCoreOnly=true;
+    const bool initialized=graph->initialize(desc);
+    graph->shutdown();
+    graph=std::make_unique<pipeline::EnhanceGraph>(context,ring,&core);
+    const bool kept=initialized&&bool(core.borrow());
+    log::info("prewarm",std::format("event={} kind=ngx-core source={}x{} buildMs={:.3f}",kept?"core-ready":"core-failed",
+        width,height,std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()));
+    return kept;
+}
 bool PreviewGpuSession::adopt(const EnhancementSettings& settings,const pipeline::EnhanceGraphDesc& desc){
     if(!prepared)return false;
     const auto requested=RecentGraphCache::key(settings,{},desc);
@@ -101,6 +130,7 @@ bool PreviewGpuSession::adopt(const EnhancementSettings& settings,const pipeline
 void PreviewGpuSession::shutdown(){
     if(ring.initialized())ring.drainQueue();
     if(graph){graph->shutdown();graph.reset();}recent.evict("device-close");
+    pipeline::LmxxfNrBackend::releaseParked("device-close");
     core.close("device-close");ring.shutdown();executionQueue.Reset();context.shutdown();prepared.reset();graphBytes=0;
 }
 }

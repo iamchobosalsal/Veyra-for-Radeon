@@ -66,8 +66,8 @@ int create(const LmxxfNrCreateInfo* info,void** out){return guard([&]()->int{
     ComPtr<IDXGIFactory4> factory;ComPtr<IDXGIAdapter1> adapter;DXGI_ADAPTER_DESC1 desc{};
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))||
        FAILED(factory->EnumAdapterByLuid(c->device->GetAdapterLuid(),IID_PPV_ARGS(&adapter)))||
-       FAILED(adapter->GetDesc1(&desc))||amdNrProvider(desc.VendorId,desc.Description)!=AmdNrProvider::LmxxfRdna4)
-        return fail("OpenNR RDNA4 shaders require a Radeon RX 9000 device; keep native NVIDIA NR on RTX",LMXXF_NR_UNAVAILABLE);
+       FAILED(adapter->GetDesc1(&desc))||amdNrProvider(desc.VendorId,desc.Description,desc.DeviceId)!=AmdNrProvider::LmxxfRdna4)
+        return fail("OpenNR RDNA4 shaders require a Radeon RX 9000 or AI PRO R9700 device",LMXXF_NR_UNAVAILABLE);
     auto key=c.get();contexts.emplace(key,std::move(c));*out=key;return LMXXF_NR_OK;
 });}
 int drain(void* p){return guard([&]()->int{

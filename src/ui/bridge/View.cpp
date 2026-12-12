@@ -1,6 +1,7 @@
 // QML bridge: View responsibilities.
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/ui/MaskGeometry.h"
+#include "veyra/ui/RemotePlayResume.h"
 
 namespace veyra::ui {
 // --- NR protection regions drawn on the picture (#8) ------------------------
@@ -32,10 +33,13 @@ void drawProtectionOutline(HWND overlay, HWND video, RECT box, bool ellipse) {
         ShowWindow(overlay, SW_SHOWNOACTIVATE);
     SelectObject(memory, previous); DeleteObject(bitmap); DeleteDC(memory); ReleaseDC(nullptr, screen);
 }
+engine::EffectType maskNodeType(bool hud) {
+    return hud?engine::EffectType::FrameGeneration:engine::EffectType::Protection;
+}
 }
 
-QVariantMap QmlPlayerBridge::maskState(bool allEffects) const {
-    const auto* node=impl_->chain.firstOf(allEffects?engine::EffectType::Exclusion:engine::EffectType::Protection);
+QVariantMap QmlPlayerBridge::maskState(bool hud) const {
+    const auto* node=impl_->chain.firstOf(maskNodeType(hud));
     const auto value=node?node->protection:engine::ProtectionSettings{};
     QVariantList regions;
     for(int index=0;index<int(value.regions.size());++index){
@@ -44,17 +48,16 @@ QVariantMap QmlPlayerBridge::maskState(bool allEffects) const {
             {"right",q.right},{"bottom",q.bottom},{"ellipse",q.ellipse}};
     }
     const auto& first=value.regions[0];
-    return {{"overlayVisible",allEffects&&exclusionOverlayVisible()},{"selected",allEffects?impl_->exclusionSelected:-1},{"enabled",node&&node->enabled},{"feather",value.featherPixels},{"regions",regions},
+    return {{"overlayVisible",hud&&exclusionOverlayVisible()},{"selected",hud?impl_->exclusionSelected:-1},{"enabled",node&&node->enabled},{"feather",value.featherPixels},{"regions",regions},
         {"left",first.left},{"top",first.top},{"right",first.right},{"bottom",first.bottom},
-        {"drawShape",impl_->protExclusion==allEffects?impl_->protDraw:QString{}}};
+        {"drawShape",impl_->protHud==hud?impl_->protDraw:QString{}}};
 }
 QVariantMap QmlPlayerBridge::exclusionState() const {return maskState(true);}
 QVariantList QmlPlayerBridge::protectionRegions() const {return maskState(false).value("regions").toList();}
 QString QmlPlayerBridge::protectionDrawShape() const { return impl_->protDraw; }
 
-bool QmlPlayerBridge::editProtection(const std::function<bool(engine::ChainNode&)>& edit,bool allEffects) {
-    const auto type=allEffects?engine::EffectType::Exclusion:engine::EffectType::Protection;
-    if(allEffects&&!impl_->chain.firstOf(type)&&addEffect(QStringLiteral("exclusion"))<0)return false;
+bool QmlPlayerBridge::editProtection(const std::function<bool(engine::ChainNode&)>& edit,bool hud) {
+    const auto type=maskNodeType(hud);
     for (uint32_t i = 0; i < impl_->chain.nodeCount; ++i) {
         auto& node = impl_->chain.nodes[i];
         if (node.type != type) continue;
@@ -68,12 +71,12 @@ bool QmlPlayerBridge::editProtection(const std::function<bool(engine::ChainNode&
         else emitParameterChanged(&QmlPlayerBridge::protectionChanged,wasValid);
         return accepted;
     }
-    emit notice(tr("处理链中没有 NR 保护节点，未更改设置"), true);
+    if(!hud)emit notice(tr("处理链中没有 NR 保护节点，未更改设置"), true);
     return false;
 }
 
 bool QmlPlayerBridge::beginProtectionDraw(const QString& shape) {return beginMaskDraw(false,shape);}
-bool QmlPlayerBridge::beginMaskDraw(bool allEffects,const QString& shape) {
+bool QmlPlayerBridge::beginMaskDraw(bool hud,const QString& shape) {
     auto& i = *impl_;
     if (shape.isEmpty()) {
         i.maskOverlayGeometry.clear();
@@ -84,13 +87,14 @@ bool QmlPlayerBridge::beginMaskDraw(bool allEffects,const QString& shape) {
     if (shape != QLatin1String("rect") && shape != QLatin1String("ellipse")) return false;
     if (!i.snapshot.running || !i.videoWindow) { emit notice(tr("请先打开视频，再在画面上绘制保护区域"), true); return false; }
     bool space = false;
-    const auto* node=i.chain.firstOf(allEffects?engine::EffectType::Exclusion:engine::EffectType::Protection);
+    const auto* node=i.chain.firstOf(maskNodeType(hud));
+    if(hud&&(!node||hudProtect()!=int(engine::HudProtectMode::Regions)))return false;
     const auto parameters=node?node->protection:engine::ProtectionSettings{};
     for(const auto& q:parameters.regions)space|=q.empty();
     if (!space) { emit notice(tr("最多 4 个保护区域，请先删除一个"), true); return false; }
     endExclusionMove(false);
-    if(allEffects)setExclusionOverlayVisible(true);
-    i.protDraw = shape;i.protExclusion=allEffects;
+    if(hud)setExclusionOverlayVisible(true);
+    i.protDraw = shape;i.protHud=hud;
     emit protectionDrawChanged();emit protectionChanged();
     return true;
 }
@@ -109,7 +113,7 @@ void QmlPlayerBridge::updateProtectionDraw(double x0, double y0, double x1, doub
 
 bool QmlPlayerBridge::commitProtectionDraw(double x0, double y0, double x1, double y1) {
     auto& i = *impl_;
-    const bool allEffects=i.protExclusion;
+    const bool hud=i.protHud;
     const bool ellipse = i.protDraw == QLatin1String("ellipse");
     const bool armed = !i.protDraw.isEmpty();
     beginProtectionDraw(QString());
@@ -129,14 +133,18 @@ bool QmlPlayerBridge::commitProtectionDraw(double x0, double y0, double x1, doub
     if (q.empty()) return false;
     const bool ok = editProtection([&](engine::ChainNode& node) {
         for (auto& slot : node.protection.regions)
-            if (slot.empty()) { slot = q; node.enabled = true; node.protection.enabled = true; return true; }
+            if (slot.empty()) {
+                slot = q;
+                if (!hud) node.enabled = node.protection.enabled = true;
+                return true;
+            }
         emit notice(tr("最多 4 个保护区域，请先删除一个"), true);
         return false;
-    },allEffects);
-    veyra::log::info("ui-protection", std::format("{} accepted={} bounds={:.3f},{:.3f},{:.3f},{:.3f} allEffects={} source-normalized",
-                                                  ellipse ? "ellipse" : "rectangle", ok, q.left, q.top, q.right, q.bottom,allEffects));
-    if(ok&&allEffects){
-        const auto* node=i.chain.firstOf(engine::EffectType::Exclusion);
+    },hud);
+    veyra::log::info("ui-protection", std::format("{} accepted={} bounds={:.3f},{:.3f},{:.3f},{:.3f} hud={} source-normalized",
+                                                  ellipse ? "ellipse" : "rectangle", ok, q.left, q.top, q.right, q.bottom,hud));
+    if(ok&&hud){
+        const auto* node=i.chain.firstOf(engine::EffectType::FrameGeneration);
         if(node)for(int k=0;k<int(node->protection.regions.size());++k)
             if(node->protection.regions[size_t(k)]==q)i.exclusionSelected=k;
         emit protectionChanged();
@@ -145,25 +153,23 @@ bool QmlPlayerBridge::commitProtectionDraw(double x0, double y0, double x1, doub
     return ok;
 }
 
-bool QmlPlayerBridge::setMaskEnabled(bool allEffects,bool enabled) {
-    return editProtection([&](engine::ChainNode& node){node.enabled=enabled;node.protection.enabled=enabled;return true;},allEffects);
-}
-bool QmlPlayerBridge::setMaskFeather(bool allEffects,double pixels) {
+bool QmlPlayerBridge::setMaskFeather(bool hud,double pixels) {
     if(!std::isfinite(pixels)||pixels<0||pixels>64)return false;
-    return editProtection([&](engine::ChainNode& node){node.protection.featherPixels=float(pixels);return true;},allEffects);
+    return editProtection([&](engine::ChainNode& node){node.protection.featherPixels=float(pixels);return true;},hud);
 }
-bool QmlPlayerBridge::clearMaskRegions(bool allEffects) {
-    if(allEffects){endExclusionMove(false);impl_->exclusionSelected=-1;}
-    return editProtection([](engine::ChainNode& node){node.protection.regions={};return true;},allEffects);
+
+bool QmlPlayerBridge::clearMaskRegions(bool hud) {
+    if(hud){endExclusionMove(false);impl_->exclusionSelected=-1;}
+    return editProtection([](engine::ChainNode& node){node.protection.regions={};return true;},hud);
 }
-bool QmlPlayerBridge::removeMaskRegion(bool allEffects,int index) {
-    if(allEffects){endExclusionMove(false);impl_->exclusionSelected=-1;}
+bool QmlPlayerBridge::removeMaskRegion(bool hud,int index) {
+    if(hud){endExclusionMove(false);impl_->exclusionSelected=-1;}
     if(index<0||index>=int(engine::ProtectionSettings{}.regions.size()))return false;
     return editProtection([&](engine::ChainNode& node){
         auto& regions=node.protection.regions;
         for(size_t i=size_t(index);i+1<regions.size();++i)regions[i]=regions[i+1];
         regions.back()={};return true;
-    },allEffects);
+    },hud);
 }
 
 bool QmlPlayerBridge::removeProtectionRegion(int index) {
@@ -186,7 +192,10 @@ bool QmlPlayerBridge::setProtectionFeather(double pixels) {
 
 
 // Persistent editor overlay: deliberately outside the processing/presentation textures.
-bool QmlPlayerBridge::exclusionOverlayVisible() const {return impl_->prefBool("exclusionOverlay",false);}
+bool QmlPlayerBridge::exclusionOverlayVisible() const {
+    return hudProtect()==int(engine::HudProtectMode::Regions)&&impl_->prefBool("exclusionOverlay",false)
+        &&impl_->chain.firstOf(engine::EffectType::FrameGeneration);
+}
 void QmlPlayerBridge::setExclusionOverlayVisible(bool visible) {
     if(visible==exclusionOverlayVisible())return;
     if(!visible){endExclusionMove(false);impl_->exclusionSelected=-1;}
@@ -195,7 +204,7 @@ void QmlPlayerBridge::setExclusionOverlayVisible(bool visible) {
 }
 void QmlPlayerBridge::selectExclusionRegion(int index) {
     endExclusionMove(false);
-    const auto* node=impl_->chain.firstOf(engine::EffectType::Exclusion);
+    const auto* node=impl_->chain.firstOf(engine::EffectType::FrameGeneration);
     if(!node||index<0||index>=int(node->protection.regions.size())||node->protection.regions[size_t(index)].empty())index=-1;
     impl_->exclusionSelected=index;
     if(index>=0)setExclusionOverlayVisible(true);
@@ -204,7 +213,7 @@ void QmlPlayerBridge::selectExclusionRegion(int index) {
 bool QmlPlayerBridge::beginExclusionMove(double x,double y) {
     auto& i=*impl_;
     if(!exclusionOverlayVisible()||!i.videoWindow||!i.protDraw.isEmpty()||!std::isfinite(x)||!std::isfinite(y))return false;
-    const auto* node=i.chain.firstOf(engine::EffectType::Exclusion);
+    const auto* node=i.chain.firstOf(engine::EffectType::FrameGeneration);
     if(!node)return false;
     RECT c{};GetClientRect(i.videoWindow,&c);const auto e=i.snapshot.metrics.resolution.output;
     const auto uv=i.engine.previewView().sourcePoint(float(x*c.right),float(y*c.bottom),float(c.right),float(c.bottom),float(e.width),float(e.height));
@@ -238,7 +247,7 @@ bool QmlPlayerBridge::endExclusionMove(bool commit) {
 void QmlPlayerBridge::updateMaskOverlay() {
     auto& i=*impl_;
     if(!i.protDraw.isEmpty())return;
-    const auto* node=i.chain.firstOf(engine::EffectType::Exclusion);
+    const auto* node=i.chain.firstOf(engine::EffectType::FrameGeneration);
     if(!exclusionOverlayVisible()||!node||!hasSource()||!i.videoWindow||!IsWindowVisible(i.videoWindow)){
         if(i.protOverlay)ShowWindow(i.protOverlay,SW_HIDE);
         i.maskOverlayGeometry.clear();return;
@@ -246,12 +255,15 @@ void QmlPlayerBridge::updateMaskOverlay() {
     RECT c{};GetClientRect(i.videoWindow,&c);if(c.right<1||c.bottom<1)return;
     const auto e=i.snapshot.metrics.resolution.output;const auto view=i.engine.previewView();
     if(!e.width||!e.height)return;
+    const float adaptiveRatio=view.adaptiveWidthRatio(float(c.right),float(c.bottom),float(e.width),float(e.height));
     QVariantList geometry{int(c.right),int(c.bottom),i.exclusionSelected};
     for(int k=0;k<int(node->protection.regions.size());++k){
         const auto q=i.exclusionDragging&&k==i.exclusionSelected?i.exclusionPreview:node->protection.regions[size_t(k)];
         if(q.empty())continue;
         const auto b=mask::hostBounds(q,view,float(c.right),float(c.bottom),float(e.width),float(e.height));
-        geometry<<QVariant(QVariantList{k,b[0],b[1],b[2],b[3],q.ellipse});
+        QVariantList bounds{k,b[0],b[1],b[2],b[3],q.ellipse};
+        if(q.ellipse&&adaptiveRatio!=1.0f)bounds<<adaptiveRatio;
+        geometry<<QVariant(std::move(bounds));
     }
     if(geometry.size()==3){if(i.protOverlay)ShowWindow(i.protOverlay,SW_HIDE);i.maskOverlayGeometry.clear();return;}
     if(geometry==i.maskOverlayGeometry&&i.protOverlay&&IsWindowVisible(i.protOverlay))return;
@@ -271,7 +283,24 @@ void QmlPlayerBridge::updateMaskOverlay() {
             Gdiplus::Pen pen(Gdiplus::Color(255,255,48,48),selected?3.0f:2.0f);
             Gdiplus::SolidBrush fill(Gdiplus::Color(selected?36:12,255,32,32));
             Gdiplus::RectF box(b[1].toFloat(),b[2].toFloat(),std::max(1.0f,b[3].toFloat()-b[1].toFloat()),std::max(1.0f,b[4].toFloat()-b[2].toFloat()));
-            if(b[5].toBool()){g.FillEllipse(&fill,box);g.DrawEllipse(&pen,box);}else{g.FillRectangle(&fill,box);g.DrawRectangle(&pen,box);}
+            if(b[5].toBool()&&adaptiveRatio!=1.0f){
+                // The visible edge must follow the same nonlinear transform as the mask hit test.
+                const int index=b[0].toInt();
+                const auto q=i.exclusionDragging&&selected?i.exclusionPreview:node->protection.regions[size_t(index)];
+                std::array<Gdiplus::PointF,96> outline;
+                constexpr float turn=6.283185307179586f;
+                const float centerX=(q.left+q.right)*.5f,centerY=(q.top+q.bottom)*.5f;
+                const float radiusX=(q.right-q.left)*.5f,radiusY=(q.bottom-q.top)*.5f;
+                for(size_t point=0;point<outline.size();++point){
+                    const float angle=float(point)*turn/float(outline.size());
+                    const auto mapped=view.displayPoint(centerX+std::cos(angle)*radiusX,centerY+std::sin(angle)*radiusY,
+                        float(c.right),float(c.bottom),float(e.width),float(e.height));
+                    outline[point]=Gdiplus::PointF(mapped.first,mapped.second);
+                }
+                g.FillPolygon(&fill,outline.data(),int(outline.size()));
+                g.DrawPolygon(&pen,outline.data(),int(outline.size()));
+            }else if(b[5].toBool()){g.FillEllipse(&fill,box);g.DrawEllipse(&pen,box);}
+            else{g.FillRectangle(&fill,box);g.DrawRectangle(&pen,box);}
             if(selected){Gdiplus::SolidBrush handle(Gdiplus::Color(255,255,64,64));g.FillRectangle(&handle,box.X-4,box.Y-4,8.0f,8.0f);}
         }
     }
@@ -287,6 +316,7 @@ int QmlPlayerBridge::compareMode() const { return impl_->compareMode; }
 void QmlPlayerBridge::setCompareMode(int value) {
     if (value < 0 || value > 2 || impl_->compareMode == value) return;
     impl_->compareMode = value;
+    if (value != 0) impl_->lastCompareMode = value;
     if (!impl_->holdKeyDown) impl_->engine.comparison(value, impl_->compareBase, float(impl_->compareSplit));
     veyra::log::info("ui-compare", std::format("mode={} base={} split={:.3f}", value, impl_->compareBase, impl_->compareSplit));
     // Comparison shows real frames only (a generated frame has no original to set beside
@@ -322,18 +352,126 @@ void QmlPlayerBridge::setCompareSplitAt(double fx) {
 }
 int QmlPlayerBridge::aspectMode() const { return impl_->screenFillActive ? 2 : impl_->aspectMode; }
 void QmlPlayerBridge::setAspectMode(int value) {
-    if (value < 0 || value > 6 || (impl_->aspectMode == value && !impl_->screenFillActive)) return;
+    if (value < 0 || value > engine::PreviewView::kAdaptiveWideMode || (impl_->aspectMode == value && !impl_->screenFillActive)) return;
     impl_->aspectMode = value;
     impl_->screenFillActive = false;
     impl_->prefs[QStringLiteral("aspect")] = value;
     if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "aspect mode not saved");
     applyAspect(true);
-    if (gameMode()) { updateGameGeometry(); updateGameMode(); emit gameModeChanged(); }
+    emit compareChanged();
+}
+double QmlPlayerBridge::viewZoom() const { return double(impl_->engine.previewView().zoom); }
+void QmlPlayerBridge::setViewZoom(double value) {
+    if (!std::isfinite(value)) return;
+    auto view = impl_->engine.previewView();
+    const float next = float(std::clamp(value, 0.5, 4.0));
+    if (std::abs(view.zoom - next) < 1e-4f) return;
+    view.zoom = next;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+double QmlPlayerBridge::viewPanX() const { return double(impl_->engine.previewView().centerX); }
+void QmlPlayerBridge::setViewPanX(double value) {
+    if (!std::isfinite(value)) return;
+    auto view = impl_->engine.previewView();
+    const float next = float(std::clamp(value, 0.0, 1.0));
+    if (std::abs(view.centerX - next) < 1e-4f) return;
+    view.centerX = next;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+double QmlPlayerBridge::viewPanY() const { return double(impl_->engine.previewView().centerY); }
+void QmlPlayerBridge::setViewPanY(double value) {
+    if (!std::isfinite(value)) return;
+    auto view = impl_->engine.previewView();
+    const float next = float(std::clamp(value, 0.0, 1.0));
+    if (std::abs(view.centerY - next) < 1e-4f) return;
+    view.centerY = next;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+void QmlPlayerBridge::resetPreviewView() {
+    auto view = impl_->engine.previewView();
+    view.zoom = 1.0f;
+    view.centerX = 0.5f;
+    view.centerY = 0.5f;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+void QmlPlayerBridge::applyQuickCropPreset(const QString& id) {
+    if (id == QLatin1String("reset")) {
+        setAspectMode(0);
+        resetPreviewView();
+        return;
+    }
+    if (id == QLatin1String("overscan2")) {
+        setAspectMode(0);
+        auto view = impl_->engine.previewView();
+        view.zoom = 1.04f; view.centerX = 0.5f; view.centerY = 0.5f;
+        impl_->engine.previewView(view);
+        updateMaskOverlay();
+        emit compareChanged();
+        return;
+    }
+    if (id == QLatin1String("overscan5")) {
+        setAspectMode(0);
+        auto view = impl_->engine.previewView();
+        view.zoom = 1.10f; view.centerX = 0.5f; view.centerY = 0.5f;
+        impl_->engine.previewView(view);
+        updateMaskOverlay();
+        emit compareChanged();
+        return;
+    }
+    if (id == QLatin1String("fill16x9")) {
+        setAspectMode(2);
+        resetPreviewView();
+        return;
+    }
+    if (id == QLatin1String("fill21x9")) {
+        setAspectMode(6);
+        resetPreviewView();
+        return;
+    }
+    if (id == QLatin1String("fit4x3")) {
+        setAspectMode(5);
+        resetPreviewView();
+        return;
+    }
+}
+int QmlPlayerBridge::adaptivePreservation() const { return impl_->adaptivePreservation; }
+void QmlPlayerBridge::setAdaptivePreservation(int value) {
+    auto& i = *impl_;
+    value = std::clamp(value, 0, 100);
+    if (i.adaptivePreservation == value) return;
+    i.adaptivePreservation = value;
+    i.prefs[QStringLiteral("adaptivePreservation")] = value;
+    if (auto view = i.engine.previewView(); view.mode == engine::PreviewView::kAdaptiveWideMode) {
+        view.adaptivePreservation = value;
+        i.engine.previewView(view);
+    }
+    i.prefsSaveTimer->start();
+    emit compareChanged();
+}
+int QmlPlayerBridge::adaptiveZoom() const { return impl_->adaptiveZoom; }
+void QmlPlayerBridge::setAdaptiveZoom(int value) {
+    auto& i = *impl_;
+    value = std::clamp(value, 0, 15);
+    if (i.adaptiveZoom == value) return;
+    i.adaptiveZoom = value;
+    i.prefs[QStringLiteral("adaptiveZoom")] = value;
+    if (auto view = i.engine.previewView(); view.mode == engine::PreviewView::kAdaptiveWideMode) {
+        view.adaptiveZoom = value;
+        i.engine.previewView(view);
+    }
+    i.prefsSaveTimer->start();
     emit compareChanged();
 }
 void QmlPlayerBridge::applyAspect(bool force) {
     auto& i = *impl_;
-    const bool aligned=gameMode()&&i.presentation.fullscreen&&!gameScaledPreview();
     const int mode = i.screenCropPreview ? 0 : i.screenFillActive ? 2 : i.aspectMode;
     if (!i.videoWindow) return;
     RECT r{}; GetClientRect(i.videoWindow, &r);
@@ -342,8 +480,12 @@ void QmlPlayerBridge::applyAspect(bool force) {
     const double dar=sourceAspect();
     if (!force && mode == i.aspectApplied && client == i.screenFitClient && image == i.screenFitImage && dar == i.screenFitAspect) return;
     i.screenFitClient = client; i.screenFitImage = image; i.aspectApplied = mode; i.screenFitAspect = dar;
-    auto view=force||aligned||i.screenCropPreview?engine::PreviewView{}:i.engine.previewView();
+    auto view=force||i.screenCropPreview?engine::PreviewView{}:i.engine.previewView();
     view.mode=mode;
+    if(mode==engine::PreviewView::kAdaptiveWideMode){
+        view.adaptivePreservation=i.adaptivePreservation;
+        view.adaptiveZoom=i.adaptiveZoom;
+    }
     view.displayAspect=dar>0&&image.height()>0&&std::abs(dar-double(image.width())/image.height())>.001?dar:0;
     i.engine.previewView(view);
     veyra::log::info("ui-aspect", std::format("mode={} zoom={:.3f} dar={:.4f} client={}x{} image={}x{}",mode,view.zoom,dar,
@@ -403,35 +545,92 @@ QVariantMap QmlPlayerBridge::lastSource() const {
     } else return {};
     return saved;
 }
-void QmlPlayerBridge::rememberSource(const QString& kind, const QString& label) {
-    if(kind!=QLatin1String("file")){impl_->liveKind = kind;impl_->liveLabel = label;}
+bool QmlPlayerBridge::rememberSource(const QString& kind, const QString& label) {
+    const auto rememberLive = [&] { if (kind != QLatin1String("file")) { impl_->liveKind = kind; impl_->liveLabel = label; } };
+    const bool kindChanged = impl_->lastSourceMemoryKind != kind;
     QVariantMap value{{"kind", kind}, {"label", label}};
+#ifdef VEYRA_ENABLE_REMOTEPLAY
+    if (kind == QLatin1String("ps5"))
+        value[QStringLiteral("remotePlay")] = remotePlayResumeForm(impl_->ps5Form, impl_->psn ? impl_->psn->accountId() : QString{});
+#endif
     if (kind == QLatin1String("screen")) value[QStringLiteral("screenKind")] = screenOptions().value(QStringLiteral("kind")).toInt();
-    if (impl_->prefs.value(QStringLiteral("lastSource")).toMap() == value) return;
-    impl_->prefs[QStringLiteral("lastSource")] = value;
-    if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "last source not saved");
-    emit preferencesChanged();
+    if (impl_->prefs.value(QStringLiteral("lastSource")).toMap() != value) {
+        const auto previous = impl_->prefs.value(QStringLiteral("lastSource"));
+        impl_->prefs[QStringLiteral("lastSource")] = value;
+        if (!impl_->savePrefs()) {
+            impl_->prefs[QStringLiteral("lastSource")] = previous;
+            veyra::log::warn("ui-prefs", "last source not saved");
+            return false;
+        }
+        emit preferencesChanged();
+    }
+    rememberLive();
+    impl_->lastSourceMemoryKind = kind;
+    if (kindChanged && !impl_->restoringSourcePreset && impl_->prefBool("sourcePresetMemory", false)) {
+        const auto savedMap = impl_->prefs.value(QStringLiteral("sourcePresets")).toMap();
+        const QString token = savedMap.value(kind).toString();
+        if (!token.isEmpty()) {
+            impl_->restoringSourcePreset = true;
+            if (token.startsWith(QLatin1String("scenario:"))) {
+                applyScenarioPreset(token.mid(9));
+            } else if (token.startsWith(QLatin1String("preset:"))) {
+                const auto name = wideOf(token.mid(7));
+                const auto& entries = impl_->facade.presets().entries();
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    if (entries[i].name == name && entries[i].kind == impl_->chain.mode) {
+                        applyPresetIndex(int(i));
+                        break;
+                    }
+                }
+            }
+            impl_->restoringSourcePreset = false;
+        }
+    }
+    return true;
 }
-void QmlPlayerBridge::autoResumeLastSource() {
+void QmlPlayerBridge::autoResumeLastSource(bool allowCapture) {
     if(!impl_->prefBool("autoResume",false)||impl_->openingSource||impl_->snapshot.running)return;
-    if(lastSource().isEmpty())return;
+    const auto last = lastSource();
+    if(last.isEmpty())return;
+    if (!allowCapture && last.value(QStringLiteral("kind")).toString() == QLatin1String("capture")) {
+        veyra::log::info("ui-startup", "automatic capture skipped while another Veyra holds the primary log");
+        return;
+    }
     veyra::log::info("ui-startup","automatically resuming the last source");
-    resumeLastSource();
+    // Screen resume only restores a selection and opens its dialog.
+    const bool startupFullscreen = impl_->prefBool("startFullscreen", false) &&
+        last.value(QStringLiteral("kind")).toString() != QLatin1String("screen");
+    if (startupFullscreen && !impl_->startupFullscreen.arm()) return;
+    resumeSource(last, startupFullscreen);
 }
 void QmlPlayerBridge::resumeLastSource() {
-    const auto last = lastSource();
+    impl_->startupFullscreen.cancel();
+    resumeSource(lastSource(), false);
+}
+void QmlPlayerBridge::resumeSource(const QVariantMap& last, bool startupFullscreen) {
     const QString kind = last.value(QStringLiteral("kind")).toString();
     veyra::log::info("ui-resume-source", "kind=" + kind.toStdString());
     if(kind==QLatin1String("file")){
         const QString path=last.value(QStringLiteral("label")).toString();
         if(!QFileInfo(path).isFile()){emit notice(tr("上次的视频文件不存在：%1").arg(path),true);return;}
-        openPath(path);return;
+        openPath(path, startupFullscreen);return;
     }
-    if (kind == QLatin1String("capture")) { resumeCaptureSession(); return; }
+    if (kind == QLatin1String("capture")) { resumeCaptureSession(startupFullscreen); return; }
     if (kind == QLatin1String("ps5")) {
 #ifdef VEYRA_ENABLE_REMOTEPLAY
         ps5Load();
-        if (!ps5Connect()) emit notice(tr("没能继续上次的 PS5 串流：%1").arg(impl_->ps5Status), true);
+        if (!applyRemotePlayResume(last.value(QStringLiteral("remotePlay")).toMap(), impl_->ps5Form,
+                                  impl_->psn ? impl_->psn->accountId() : QString{})) {
+            impl_->startupFullscreen.cancel();
+            emit notice(tr("上次的 PlayStation 连接信息不完整或账号已更换，请重新选择主机后连接。"), true);
+            emit navigate(QStringLiteral("ps5"));
+            return;
+        }
+        emit ps5Changed();
+        if (!ps5Connect(startupFullscreen)) {
+            emit notice(tr("没能继续上次的 PlayStation 串流：%1").arg(impl_->ps5Status), true);
+            emit navigate(QStringLiteral("ps5"));
+        }
 #else
         emit notice(tr("此版本不含 PS5 串流"), true);
 #endif
@@ -439,7 +638,7 @@ void QmlPlayerBridge::resumeLastSource() {
     }
     if (kind == QLatin1String("xbox")) {
 #ifdef VEYRA_ENABLE_XBOX
-        if (!impl_->xbox || !impl_->xbox->resumeLast()) {
+        if (!impl_->xbox || !impl_->xbox->resumeLast(startupFullscreen)) {
             emit notice(tr("没能继续上次的 Xbox 串流，请在 Xbox 串流窗口里重新选择"), true);
             emit navigate(QStringLiteral("xbox"));
         }
@@ -450,7 +649,7 @@ void QmlPlayerBridge::resumeLastSource() {
     }
     if (kind == QLatin1String("moonlight")) {
 #ifdef VEYRA_ENABLE_MOONLIGHT
-        if (!impl_->moonlight || !impl_->moonlight->resumeLast()) {
+        if (!impl_->moonlight || !impl_->moonlight->resumeLast(startupFullscreen)) {
             emit notice(tr("没能继续上次的 PC 串流，请在 PC 串流窗口里重新选择"), true);
             emit navigate(QStringLiteral("moonlight"));
         }
@@ -468,7 +667,7 @@ void QmlPlayerBridge::resumeLastSource() {
             const auto map = item.toMap();
             if (map.value(QStringLiteral("label")).toString() == label) {
                 setScreenTargetId(map.value(QStringLiteral("id")).toString());
-                startScreenCapture();
+                emit navigate(QStringLiteral("screen"));
                 return;
             }
         }
@@ -484,12 +683,14 @@ bool QmlPlayerBridge::resetNrLayer(int index) {
     if (c.mode != engine::ChainMode::List || index < 0 || index >= int(c.nodeCount) ||
         c.nodes[size_t(index)].type != engine::EffectType::NrEnhance) return false;
     auto& node = c.nodes[size_t(index)];
+    if(node.nr.residualStack)return setNrLayerParameter(index,"resetStack",1);
     const auto before = node;
     const engine::NrLayerSettings defaults;
     // The model and residual parameters, the size and the temporal option go
     // back to their defaults; the shared runtime and the on/off state stay.
     node.nr.model = defaults.model; node.nr.residual = defaults.residual;
     node.nr.temporal = defaults.temporal; node.nr.sizePolicy = defaults.sizePolicy;
+    node.nr.stackStrength=defaults.stackStrength;node.nr.stackLimit=defaults.stackLimit;node.nr.stackDetail=defaults.stackDetail;
     if (node == before) return true;
     if (!impl_->revalidate(true)) {
         const auto error = impl_->validation.message; node = before; impl_->revalidate();
@@ -503,6 +704,10 @@ QVariantList QmlPlayerBridge::frameTimes() const {
     QVariantList out;
     for (const double v : impl_->frameTimes) out << v;
     return out;
+}
+
+bool QmlPlayerBridge::hdrOutputActive() const {
+    return impl_->snapshot.running && (impl_->snapshot.hdrOutput || impl_->snapshot.videoHdrActive);
 }
 
 

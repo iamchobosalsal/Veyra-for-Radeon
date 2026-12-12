@@ -19,8 +19,19 @@ extern "C" {
 #include "veyra/media/FFmpegVideoDecoder.h"
 #include "veyra/pipeline/CaptureUploadFrame.h"
 #include "veyra/pipeline/FramePacket.h"
+#include "veyra/pipeline/ColorMetadata.h"
+#include "veyra/source/CaptureColorOverride.h"
 
 namespace veyra::source {
+
+pipeline::ColorDescription resolveCompressedCaptureColor(AVFrame& frame,const pipeline::ColorDescription& fallback,unsigned rangeOverride) {
+    auto color=pipeline::resolveFrameColor(frame,fallback);
+    if(rangeOverride){
+        applyCaptureColorOverride(color,rangeOverride);
+        frame.color_range=color.range==pipeline::ColorRange::Limited?AVCOL_RANGE_MPEG:AVCOL_RANGE_JPEG;
+    }
+    return color;
+}
 
 namespace {
 
@@ -61,8 +72,11 @@ struct CaptureCompressedDecoder::Impl {
     media::FFmpegVideoDecoder decoder;
     AVCodecParameters* parameters = nullptr;
     SwsContext* sws = nullptr;
+    bool nativeSoftwareExtent = false;
     bool stream = false;               // setStreamProfile(): PC / Xbox streaming
+    bool preferD3D11VA = false;        // setPreferD3D11VA(): H.264 also takes leased D3D11VA
     bool hardwareRequested = false;
+    bool preferredD3D11 = false;
     bool hardware = false;
     bool hardwareChecked = false;
     bool waiting = false;
@@ -132,7 +146,7 @@ struct CaptureCompressedDecoder::Impl {
         decoder.close();
         codec = CaptureCodec::None;
         width = height = 0;
-        hardwareRequested = hardware = hardwareChecked = waiting = false;
+        hardwareRequested = hardware = hardwareChecked = waiting = preferredD3D11 = false;
         decoder.setPreferNativeAv1Hardware(false);
         depthWarningLogged = false;
         frames = failures = fallbacks = 0;
@@ -184,11 +198,24 @@ struct CaptureCompressedDecoder::Impl {
                     captureCodecKey(codec), description->comp[0].depth));
             }
         }
+        const bool native=stream&&nativeSoftwareExtent;
+        const int outputWidth=native?frame.width:int(width),outputHeight=native?frame.height:int(height);
+        if(outputWidth<=0||outputHeight<=0||outputWidth>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION||
+           outputHeight>D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION){
+            error="invalid decoded video extent";++failures;return false;
+        }
+        if(target->width!=outputWidth||target->height!=outputHeight||
+           target->format!=AV_PIX_FMT_NV12||!target->data[0]||!target->data[1]){
+            if(!native){error="fixed capture target extent or buffer does not match";++failures;return false;}
+            av_frame_unref(target);
+            target->format=AV_PIX_FMT_NV12;target->width=outputWidth;target->height=outputHeight;
+            if(av_frame_get_buffer(target,32)<0){error="native-size stream output allocation failed";++failures;return false;}
+        }
         if (planarToNv12(frame, target)) { copyFrameProperties(frame, target, true); return true; }
         // swscale cannot supply the analysis pixels of an upload-backed target.
         pipeline::useCaptureUploadCpuPlanes(*target);
         sws = sws_getCachedContext(sws, frame.width, frame.height, sourceFormat,
-            int(width), int(height), AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            outputWidth, outputHeight, AV_PIX_FMT_NV12, SWS_BILINEAR, nullptr, nullptr, nullptr);
         if (sws == nullptr) {
             error = "swscale context creation failed";
             ++failures;
@@ -217,7 +244,7 @@ CaptureCompressedDecoder::CaptureCompressedDecoder() : p_(std::make_unique<Impl>
 CaptureCompressedDecoder::~CaptureCompressedDecoder() = default;
 
 bool CaptureCompressedDecoder::open(CaptureCodec codec, unsigned width, unsigned height,
-    const uint8_t* extradata, size_t extradataBytes, ID3D12Device* device, ID3D12CommandQueue* queue)
+    const uint8_t* extradata, size_t extradataBytes, ID3D12Device* device, ID3D12CommandQueue* queue, HardwareMode mode)
 {
     auto& p = *p_;
     p.close();
@@ -250,11 +277,14 @@ bool CaptureCompressedDecoder::open(CaptureCodec codec, unsigned width, unsigned
     // decoder as the recorded fallback.
     if (codec != CaptureCodec::Mjpeg && device != nullptr && queue != nullptr) {
         p.hardwareRequested = true;
+        const bool retained = (mode == HardwareMode::D3D11Retained || (p.stream && p.preferD3D11VA)) && codec == CaptureCodec::H264;
+        p.preferredD3D11 = retained || (p.stream && codec == CaptureCodec::Hevc);
         bool opened = false;
-        if (p.stream && codec == CaptureCodec::Hevc) {
+        if (p.preferredD3D11) {
             const LUID luid = device->GetAdapterLuid();
             opened = p.decoder.openD3D11VA(p.parameters, 1, 10000000,
-                (uint64_t(uint32_t(luid.HighPart)) << 32) | uint64_t(luid.LowPart), device, true);
+                (uint64_t(uint32_t(luid.HighPart)) << 32) | uint64_t(luid.LowPart), device, true,
+                retained ? media::D3D11SurfaceOwnership::RetainedByFrame : media::D3D11SurfaceOwnership::Borrowed);
         } else {
             p.decoder.setPreferNativeAv1Hardware(p.stream);
             opened = p.decoder.openD3D12VA(p.parameters, 1, 10000000, device, queue, true);
@@ -262,8 +292,8 @@ bool CaptureCompressedDecoder::open(CaptureCodec codec, unsigned width, unsigned
         if (opened) {
             p.hardware = true;
         } else {
-            log::warn("capture-decode", std::format(
-                "D3D12VA open failed codec={}; falling back to the software decoder", captureCodecKey(codec)));
+            log::warn("capture-decode", std::format("{} open failed codec={}; falling back to the software decoder",
+                p.preferredD3D11 ? "D3D11VA" : "D3D12VA", captureCodecKey(codec)));
         }
     }
     if (!p.hardware && !p.openSoftwareDecoder()) {
@@ -387,14 +417,17 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
     return false;
 }
 
+void CaptureCompressedDecoder::preserveSoftwareStreamExtent(bool enabled) { p_->nativeSoftwareExtent=enabled; }
+
 bool CaptureCompressedDecoder::opened() const { return p_->decoder.opened(); }
 bool CaptureCompressedDecoder::hardwareActive() const { return p_->hardware; }
 bool CaptureCompressedDecoder::waitingForInput() const { return p_->waiting; }
+bool CaptureCompressedDecoder::surfaceBusy() const { return p_->decoder.receiveStatus() == media::DecodeReceiveStatus::SurfaceBusy; }
 void CaptureCompressedDecoder::recoverAtKeyframe() { p_->decoder.recoverAtKeyframe(); }
 const char* CaptureCompressedDecoder::backendName() const
 {
-    if (p_->hardware) return p_->stream && p_->codec == CaptureCodec::Hevc ? "d3d11va" : "d3d12va";
-    if (p_->hardwareRequested) return "software(after d3d12va)";
+    if (p_->hardware) return p_->decoder.decodePathName();
+    if (p_->hardwareRequested) return p_->preferredD3D11 ? "software(after d3d11va)" : "software(after d3d12va)";
     return p_->decoder.opened() ? "software" : "none";
 }
 const std::string& CaptureCompressedDecoder::lastError() const { return p_->error; }
@@ -405,6 +438,7 @@ double CaptureCompressedDecoder::decodeMsAverage() const { return p_->decodeMs; 
 double CaptureCompressedDecoder::convertMsAverage() const { return p_->convertMs; }
 void CaptureCompressedDecoder::close() { p_->close(); }
 void CaptureCompressedDecoder::setStreamProfile(bool enabled) { p_->stream = enabled; }
+void CaptureCompressedDecoder::setPreferD3D11VA(bool enabled) { p_->preferD3D11VA = enabled; }
 bool CaptureCompressedDecoder::hardwareSurface(pipeline::HardwareSurfaceInput& out) const
 {
     const auto& view = p_->decoder.hardwareSurface();

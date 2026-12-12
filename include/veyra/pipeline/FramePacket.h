@@ -9,6 +9,7 @@
 #include <d3d12.h>
 
 #include "veyra/pipeline/DoviP7Constants.h"
+#include "veyra/pipeline/DoviCm4.h"
 #include <dxgiformat.h>
 
 struct AVFrame;   // Custom (P5): FFmpeg frame, borrowed for the EL; not owned here
@@ -84,6 +85,8 @@ enum class SourcePixelFormat : uint8_t {
     Yvyu,      // YVYU 4:2:2
     V210,      // DeckLink 10-bit 4:2:2, four LE words per six pixels
     Rgb10xLE,  // DeckLink R10l: R bits 31..22, G 21..12, B 11..2
+    Y210,      // packed 10-bit 4:2:2, Y0 U Y1 V in 16-bit words
+    P210,      // semiplanar 10-bit 4:2:2, UV at full luma height
 };
 // Value carried in EnhanceGraphDesc::packedInput; 0 means "not a packed input".
 constexpr uint32_t packedInputCode(SourcePixelFormat format) {
@@ -95,6 +98,7 @@ constexpr uint32_t packedInputCode(SourcePixelFormat format) {
     case SourcePixelFormat::Yvyu: return 5;
     case SourcePixelFormat::V210: return 6;
     case SourcePixelFormat::Rgb10xLE: return 7;
+    case SourcePixelFormat::Y210: return 8;
     default: break;
     }
     return 0;
@@ -134,6 +138,30 @@ struct DolbyVisionP5 {
     float curve[3][3] = {{0, 0, 1}, {0, 0, 1}, {0, 0, 1}};
 };
 
+// Where a resolved transfer function came from. A stream that declares nothing is
+// resolved to the documented SDR default, and without provenance the UI could not
+// tell that apart from a stream that really said SDR.
+enum class ColorSource : uint8_t {
+    Unknown = 0,
+    Vui,      // the stream's own VUI carried an explicit value
+    Sei,      // an SEI declared the transfer (reserved; not parsed yet)
+    Manual,   // set by the viewer for this address
+    Fallback, // nothing declared; a documented default was applied
+    IptvHlg   // nothing declared; BT.2020 + >8-bit inferred as HLG (opt-in)
+};
+
+// Short stable id used by the log and the colour status line.
+inline const char* colorSourceName(ColorSource s) {
+    switch (s) {
+    case ColorSource::Vui: return "vui";
+    case ColorSource::Sei: return "sei";
+    case ColorSource::Manual: return "manual";
+    case ColorSource::Fallback: return "fallback";
+    case ColorSource::IptvHlg: return "iptv-hlg";
+    default: return "unknown";
+    }
+}
+
 // Full ingress color metadata. Assumed flags must be set when a value was
 // derived from a documented default (SD->601, HD SDR->709) rather than the
 // container; the UI surfaces these.
@@ -158,6 +186,8 @@ struct ColorDescription {
     bool matrixAssumed = false;
     bool transferAssumed = false;
     bool primariesAssumed = false;
+    // Provenance of the transfer function, for the log and the colour panel.
+    ColorSource colorSource = ColorSource::Unknown;
     // PS5 opt-in reconstruction; legacy file/capture/export sampling is unchanged.
     ChromaLocation chromaLocation = ChromaLocation::Unknown;
     bool reconstructChroma = false;
@@ -230,9 +260,9 @@ struct GpuTextureHandle {
 
 // Decoded hardware surface for the graph ingress, filled by sources whose
 // decoder owns the surface outside FFmpeg's AVFrame (today: the D3D11VA HEVC
-// path, whose textures are shared to D3D12 as NT handles). The packet never
-// owns the resource or the fence: the decoder keeps both alive for at least as
-// long as the frame it belongs to. The graph issues one GPU-side queue wait on
+// path, whose textures are shared to D3D12 as NT handles). The view is borrowed.
+// An asynchronous source retains the texture and fence through its matching
+// AVFrame. The graph issues one GPU-side queue wait on
 // `waitFence`/`waitValue` and then samples the texture by texel index inside
 // the visible extent, so decoder allocation padding is never read.
 struct HardwareSurfaceInput {
@@ -260,6 +290,10 @@ struct DoviFrameInfo {
     bool valid=false;
     uint8_t profile=0;
     float minPq=0.0f, maxPq=0.0f, avgPq=0.0f;
+    // Custom: CM v2.9 / v4.0 creative anchors for this frame. Empty when the source
+    // carries L1 only, which leaves the expansion exactly as it was before CM4
+    // existed. See pipeline/DoviCm4.h.
+    DoviCm4Info cm4{};
 };
 
 // Sentinel for DoviFrameInfo::profile when the values came from an HDR10+

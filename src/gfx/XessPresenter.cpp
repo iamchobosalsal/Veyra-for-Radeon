@@ -9,10 +9,28 @@
 #include <xess_fg/xefg_swapchain_d3d12.h>
 #include <xess_fg/xefg_swapchain_debug.h>
 #include <xell/xell_d3d12.h>
+#include <mutex>
+#include <wrl/client.h>
 #endif
 
 namespace {
 std::atomic<uint64_t> nextTraceInstance{0};
+#ifdef VEYRA_HAS_XESS
+// Native and modified sessions can share the same module during an adapter switch.
+enum class ProviderMode { Stock, Intel, Unlocked };
+std::mutex providerModeMutex;
+unsigned nativeContexts=0, unlockedContexts=0, legacyContexts=0;
+
+uint32_t renderVendor(ID3D12Device* device) {
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if(!device||FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))||
+        FAILED(factory->EnumAdapterByLuid(device->GetAdapterLuid(),IID_PPV_ARGS(&adapter)))||
+        FAILED(adapter->GetDesc1(&desc)))return 0;
+    return desc.VendorId;
+}
+#endif
 int64_t traceHost(){return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()/100;}
 // Local wide->narrow for log lines (the presenter's detail strings are wide).
 std::string narrowDetail(const std::wstring& value){
@@ -27,7 +45,8 @@ std::string narrowDetail(const std::wstring& value){
 
 namespace veyra::gfx {
 struct XessPresenter::Impl {
-    const bool traceEnabled=GetEnvironmentVariableW(L"VEYRA_TEST_TRACE_XESS",nullptr,0)>0;
+    const bool testTraceEnabled=GetEnvironmentVariableW(L"VEYRA_TEST_TRACE_XESS",nullptr,0)>0;
+    bool traceEnabled() const {return testTraceEnabled||diagnostics::privateFrameTraceActive();}
     const uint64_t traceInstance=++nextTraceInstance;
     pipeline::FrameIdentity traceIdentity{};
     uint32_t preparationCycle=0;
@@ -37,14 +56,15 @@ struct XessPresenter::Impl {
     int64_t presentBegin=0;
     uint64_t generated=0,presented=0;
     uint32_t requestedGenerated=0;   // generated frames requested by the user (0 = 2X stock)
-    uint32_t maxInterpolations=1;    // runtime-reported ceiling after the unlock
+    uint32_t maxInterpolations=1;    // runtime-reported ceiling on the current device
 #ifdef VEYRA_HAS_XESS
+    ProviderMode mode=ProviderMode::Stock;
+    bool usesLegacyState=false;
     HMODULE fgDll=nullptr,llDll=nullptr;
     xefg_swapchain_handle_t fg=nullptr;
     xell_context_handle_t ll=nullptr;
     uint32_t id=0,nextId=0;
     void record(diagnostics::TraceKind kind,uint32_t cycle,int64_t begin,int64_t end,uint32_t count=0){
-        if(!traceEnabled)return;
         diagnostics::FrameTraceEvent event;
         event.kind=kind;event.host100ns=end;
         if(kind!=diagnostics::TraceKind::XessSleep)event.identity=traceIdentity;
@@ -52,7 +72,8 @@ struct XessPresenter::Impl {
         event.preparationCycle=kind==diagnostics::TraceKind::XessSleep?0:preparationCycle;
         event.presentBeginHost=begin;event.presentEndHost=end;
         event.milliseconds=double(end-begin)/10000;event.count=count;
-        Logger::instance().recordFrame(event);
+        if(testTraceEnabled)Logger::instance().recordFrame(event);
+        else diagnostics::recordPrivateFrame(event);
     }
     bool cycleOpen=false,renderSubmitStarted=false,renderSubmitEnded=false;
 #define XESS_PROC(name) decltype(&name) name##Fn=nullptr
@@ -89,26 +110,57 @@ struct XessPresenter::Impl {
     ~Impl(){
         if(fg&&xefgSwapChainDestroyFn)check(xefgSwapChainDestroyFn(fg),"Destroy",true);
         if(ll&&xellDestroyContextFn)check(xellDestroyContextFn(ll),"XeLL destroy",true);
-        // Restore the provider bytes only after every XeFG/XeLL context is gone.
-        XessMfgUnlock::release();
-        // Same rule for the pacing thunk: the present hook is removed before the
-        // provider module is released.
-        XessPacing::release();
+        bool releaseLegacy=false;
+        {
+            std::lock_guard lock(providerModeMutex);
+            if(usesLegacyState&&legacyContexts>0){
+                --legacyContexts;
+                releaseLegacy=(legacyContexts==0);
+            }
+            if(mode==ProviderMode::Intel&&nativeContexts>0)--nativeContexts;
+            else if(mode==ProviderMode::Unlocked&&unlockedContexts>0)--unlockedContexts;
+        }
+        // Intel's native session does not own either legacy hook; release only when last legacy context closes.
+        if(releaseLegacy){XessMfgUnlock::release();XessPacing::release();}
         if(fgDll)FreeLibrary(fgDll);if(llDll)FreeLibrary(llDll);
     }
 #endif
 };
 XessPresenter::XessPresenter():p_(std::make_unique<Impl>()){}
 XessPresenter::~XessPresenter()=default;
-bool XessPresenter::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,IDXGIFactory2* factory,HWND window,const DXGI_SWAP_CHAIN_DESC1& desc,IDXGISwapChain3** swapchain,uint32_t fgMultiplier,bool lowLatencySleep){
+bool XessPresenter::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,IDXGIFactory2* factory,HWND window,const DXGI_SWAP_CHAIN_DESC1& desc,IDXGISwapChain3** swapchain,uint32_t fgMultiplier,bool lowLatencySleep,uint32_t adapterVendorId){
+    return prepare(device,fgMultiplier,lowLatencySleep,false,adapterVendorId)&&bindSwapChain(queue,factory,window,desc,swapchain);
+}
+bool XessPresenter::prepare(ID3D12Device* device,uint32_t fgMultiplier,bool lowLatencySleep,bool buildPipelines,uint32_t adapterVendorId){
     if(GetEnvironmentVariableW(L"VEYRA_TEST_XESS_INIT_FAILURE",nullptr,0)){
         log::warn("xess-fg","test-only initialization rejection; runtime not loaded");return false;
     }
 #ifdef VEYRA_HAS_XESS
     auto& p=*p_;const auto root=runtime::localDataDirectory()/"intel"/"experimental";
+    if(!adapterVendorId)adapterVendorId=renderVendor(device);
+    const bool intel=adapterVendorId==0x8086;
+    p.requestedGenerated=fgMultiplier>1?fgMultiplier-1:0;
+    if(!adapterVendorId&&p.requestedGenerated>1){
+        log::warn("xess-mfg","render adapter could not be identified for multi-frame generation");
+        return false;
+    }
+    {
+        std::lock_guard lock(providerModeMutex);
+        if(intel||p.requestedGenerated>1){
+            if(intel?unlockedContexts!=0:nativeContexts!=0){
+                log::warn("xess-mfg","active XeSS context uses a different provider mode");
+                return false;
+            }
+            if(intel){++nativeContexts;p.mode=ProviderMode::Intel;}
+            else{++unlockedContexts;p.mode=ProviderMode::Unlocked;}
+        }
+        p.usesLegacyState=!intel;
+        if(p.usesLegacyState)++legacyContexts;
+    }
     auto load=[&](const wchar_t* name){auto path=std::filesystem::absolute(root/name);
         auto module=LoadLibraryExW(path.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
-        log::info("xess-fg",std::format("load {} result={} win32={}",path.string(),module!=nullptr,module?0:GetLastError()));return module;};
+        if(module){HMODULE pinned=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(module),&pinned);}
+        log::info("xess-fg",std::format("load {} result={} win32={}",veyra::runtime::pathUtf8(path),module!=nullptr,module?0:GetLastError()));return module;};
     p.llDll=load(L"libxell.dll");if(!p.llDll)return false;
     p.fgDll=load(L"libxess_fg.dll");if(!p.fgDll)return false;
 #define LOAD(module,name) p.name##Fn=reinterpret_cast<decltype(p.name##Fn)>(GetProcAddress(p.module,#name));if(!p.name##Fn){log::error("xess-fg","missing export " #name);return false;}
@@ -132,13 +184,9 @@ bool XessPresenter::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,ID
     LOAD(llDll,xellSleep)
     LOAD(llDll,xellAddMarkerData)
 #undef LOAD
-    // Multi-frame generation needs the audited OptiScaler unlock before the
-    // first XeFG context exists; 2X deliberately leaves the provider untouched.
-    p.requestedGenerated=fgMultiplier>1?fgMultiplier-1:0;
-    // 2X is the provider's stock behaviour: no unlock, no pacing, and the
-    // presenter must not treat "nothing to unlock" as a failure (that used to
-    // drop the whole XeSS session back to native presentation).
-    if(p.requestedGenerated>1){
+    // Keep SDK-owned frame generation and pacing on Intel. Other devices
+    // retain stock 2X and the existing audited unlock for higher requests.
+    if(p.mode==ProviderMode::Unlocked){
         const auto unlock=XessMfgUnlock::apply(p.fgDll,p.requestedGenerated);
         p.maxInterpolations=unlock.maxInterpolations;
         veyra::log::info("xess-mfg",std::format("unlock requestedGenerated={} applied={} identityVerified={} recognisedBuild={}",
@@ -164,20 +212,41 @@ bool XessPresenter::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,ID
     xell_sleep_params_t sleep{};sleep.bLowLatencyMode=lowLatencySleep?1:0;
     if(!p.check(p.xellSetSleepModeFn(p.ll,&sleep),"XeLL sleep mode",true))return false;
     log::info("xess-fg",std::format("XeLL bLowLatencyMode={} (0 = pass-through; sleep/markers still issued per XeLL contract)",unsigned(sleep.bLowLatencyMode)));
-    // Query the real ceiling before deciding what to request. The unlock (U5)
-    // is what makes this report more than 1 on a non-Intel GPU.
+    // Use the actual runtime limit without increasing swapchain allocation.
     {
         xefg_swapchain_properties_t runtimeProperties{};
-        if(p.check(p.xefgSwapChainGetPropertiesFn(p.fg,&runtimeProperties),"GetProperties(runtime)",true)){
+        const bool reported=p.check(p.xefgSwapChainGetPropertiesFn(p.fg,&runtimeProperties),"GetProperties(runtime)",true);
+        if(intel&&(!reported||runtimeProperties.maxSupportedInterpolations==0))return false;
+        if(reported){
             p.maxInterpolations=runtimeProperties.maxSupportedInterpolations>0?runtimeProperties.maxSupportedInterpolations:1;
-            XessMfgUnlock::reportRuntimeCeiling(p.maxInterpolations);
+            if(intel)log::info("xess-mfg",std::format("Intel native requested={}X maximum={}X",p.requestedGenerated+1,p.maxInterpolations+1));
+            else XessMfgUnlock::reportRuntimeCeiling(p.maxInterpolations);
         }
-        if(p.requestedGenerated>0&&p.maxInterpolations<p.requestedGenerated){
-            log::error("xess-mfg",std::format("requested {}X but the runtime reports maxInterpolatedFrames={}",p.requestedGenerated+1,p.maxInterpolations));
-            return false;
+        if(p.requestedGenerated>0&&p.maxInterpolations>0&&p.maxInterpolations<p.requestedGenerated){
+            // Clamp to the runtime ceiling instead of dropping the whole XeSS
+            // session; the UI ladder is corrected from maxInterpolatedFrames().
+            log::warn("xess-mfg",std::format("requested {}X clamped to runtime ceiling {}X",p.requestedGenerated+1,p.maxInterpolations+1));
+            p.requestedGenerated=p.maxInterpolations;
         }
     }
-    xefg_swapchain_d3d12_init_params_t init{};init.maxInterpolatedFrames=p.requestedGenerated>0?p.requestedGenerated:1;init.uiMode=XEFG_SWAPCHAIN_UI_MODE_AUTO;
+    if(buildPipelines){
+        const auto build=reinterpret_cast<decltype(&xefgSwapChainD3D12BuildPipelines)>(
+            GetProcAddress(p.fgDll,"xefgSwapChainD3D12BuildPipelines"));
+        if(build)return p.check(build(p.fg,nullptr,1,0),"BuildPipelines",true);
+        log::warn("xess-fg","pipeline prebuild unavailable in this runtime");
+    }
+    return true;
+#else
+    (void)device;(void)fgMultiplier;(void)lowLatencySleep;(void)buildPipelines;(void)adapterVendorId;
+    log::error("xess-fg","Intel XeSS SDK unavailable at build time");return false;
+#endif
+}
+bool XessPresenter::bindSwapChain(ID3D12CommandQueue* queue,IDXGIFactory2* factory,HWND window,
+                                  const DXGI_SWAP_CHAIN_DESC1& desc,IDXGISwapChain3** swapchain){
+#ifdef VEYRA_HAS_XESS
+    auto& p=*p_;
+    if(!p.fg||!p.ll)return false;
+    xefg_swapchain_d3d12_init_params_t init{};init.maxInterpolatedFrames=XEFG_SWAPCHAIN_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES;init.uiMode=XEFG_SWAPCHAIN_UI_MODE_AUTO;
     xefg_swapchain_properties_t properties{};
     // The API can wrap a caller-owned native swapchain if one is supplied.
     // Veyra's sink supplies an empty pointer after releasing the old backend;
@@ -204,8 +273,8 @@ bool XessPresenter::initialize(ID3D12Device* device,ID3D12CommandQueue* queue,ID
     }
     return p.check(p.xefgSwapChainD3D12GetSwapChainPtrFn(p.fg,__uuidof(IDXGISwapChain3),reinterpret_cast<void**>(swapchain)),"GetSwapChain",true);
 #else
-    (void)device;(void)queue;(void)factory;(void)window;(void)desc;(void)swapchain;(void)fgMultiplier;(void)lowLatencySleep;
-    log::error("xess-fg","Intel XeSS SDK unavailable at build time");return false;
+    (void)queue;(void)factory;(void)window;(void)desc;(void)swapchain;
+    return false;
 #endif
 }
 uint32_t XessPresenter::beginInput(){
@@ -216,9 +285,9 @@ uint32_t XessPresenter::beginInput(){
     if(p.cycleOpen)return p.nextId;
     const auto frameId=++p.nextId;
     diagnostics::CpuStallTrace trace("xess-begin-stall",frameId);
-    const auto sleepBegin=p.traceEnabled?traceHost():0;
+    const auto sleepBegin=p.traceEnabled()?traceHost():0;
     const bool slept=p.check(p.xellSleepFn(p.ll,frameId),"XeLL sleep");trace.mark("sleep");
-    if(p.traceEnabled)p.record(diagnostics::TraceKind::XessSleep,frameId,sleepBegin,traceHost(),slept?1:0);
+    if(sleepBegin)p.record(diagnostics::TraceKind::XessSleep,frameId,sleepBegin,traceHost(),slept?1:0);
     p.cycleOpen=slept&&p.marker(XELL_SIMULATION_START,frameId);
     p.renderSubmitStarted=p.renderSubmitEnded=false;
     return p.cycleOpen?frameId:0;
@@ -254,7 +323,7 @@ bool XessPresenter::beginFrame(uint32_t preparedFrameId,pipeline::FrameIdentity 
     p.id=beginInput();
     p.traceIdentity=identity;p.preparationCycle=preparedFrameId;
     p.cycleMismatches+=preparedFrameId&&preparedFrameId!=p.id;
-    if(p.traceEnabled){const auto now=traceHost();p.record(diagnostics::TraceKind::XessBind,p.id,now,now);}
+    if(p.traceEnabled()){const auto now=traceHost();p.record(diagnostics::TraceKind::XessBind,p.id,now,now);}
     if(log::verboseFrameLogs()&&preparedFrameId!=p.id)
         log::info("xess-fg",std::format("presentation cycle id={} preparationCycle={}; cycle timing is not source-frame latency",p.id,preparedFrameId));
     return p.id&&beginProcessing(p.id);
@@ -305,15 +374,15 @@ bool XessPresenter::tag(ID3D12GraphicsCommandList* list,ID3D12Resource* color,ID
 bool XessPresenter::beforePresent(){
 #ifdef VEYRA_HAS_XESS
     auto& p=*p_;const bool ok=endProcessing(p.id)&&p.check(p.xefgSwapChainSetPresentIdFn(p.fg,p.id),"SetPresentId")&&p.marker(XELL_PRESENT_START);
-    p.presentBegin=ok&&p.traceEnabled?traceHost():0;return ok;
+    p.presentBegin=ok&&p.traceEnabled()?traceHost():0;return ok;
 #else
     return false;
 #endif
 }
 bool XessPresenter::afterPresent(){
 #ifdef VEYRA_HAS_XESS
-    auto& p=*p_;const auto presentEnd=p.traceEnabled?traceHost():0;
-    if(p.traceEnabled&&p.presentBegin)p.record(diagnostics::TraceKind::XessPresent,p.id,p.presentBegin,presentEnd);
+    auto& p=*p_;
+    if(p.presentBegin)p.record(diagnostics::TraceKind::XessPresent,p.id,p.presentBegin,traceHost());
     if(!p.marker(XELL_PRESENT_END))return false;
     p.cycleOpen=false;
     xefg_swapchain_present_status_t status{};

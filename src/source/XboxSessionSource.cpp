@@ -2,12 +2,15 @@
 // Session flow after Greenlight's streammanager.ts / stream page (unknownskl/greenlight, MIT).
 #include "veyra/source/XboxSessionSource.h"
 #include "veyra/xbox/DisconnectPolicy.h"
+#include "veyra/xbox/ErrorDiagnostics.h"
 #include "veyra/xbox/VideoDecodeRecovery.h"
 
 #include <windows.h>
 #include <mmreg.h>
 
 #include <opus/opus.h>
+#include <variant>
+#include "veyra/remoteplay/MappedController.h"
 
 extern "C" {
 #include <libavutil/frame.h>
@@ -45,7 +48,7 @@ std::wstring widen(const std::string& text) {
 }
 
 pipeline::SourcePixelFormat pixelFormatOf(const AVFrame& frame) {
-    if (frame.format == AV_PIX_FMT_D3D12 && frame.hw_frames_ctx) {
+    if ((frame.format == AV_PIX_FMT_D3D12 || frame.format == AV_PIX_FMT_D3D11) && frame.hw_frames_ctx) {
         const auto* context = reinterpret_cast<const AVHWFramesContext*>(frame.hw_frames_ctx->data);
         return context->sw_format == AV_PIX_FMT_NV12 ? pipeline::SourcePixelFormat::NV12
              : context->sw_format == AV_PIX_FMT_P010 ? pipeline::SourcePixelFormat::P010 : pipeline::SourcePixelFormat::Unknown;
@@ -95,16 +98,6 @@ bool startsDecoding(const std::vector<uint8_t>& unit) {
     return false;
 }
 
-std::wstring describeSessionFailure(const std::string& code, const std::string& message) {
-    if (message.find("WaitingForServerToRegister") != std::string::npos)
-        return L"主机没有连上 Xbox 服务。请确认主机开着，或处于“睡眠（即时启动）”模式，并在主机的 设置 → 设备和连接 → 远程功能 里打开“启用远程功能”。";
-    if (code == "ConsoleNotFound" || message.find("not found") != std::string::npos)
-        return L"找不到这台主机，可能已从账号里移除。请刷新主机列表。";
-    if (message.find("InUse") != std::string::npos || message.find("busy") != std::string::npos)
-        return L"这台主机正在被别的设备串流。请先在那边断开。";
-    return std::format(L"主机拒绝了串流（{} {}）。", widen(code), widen(message));
-}
-
 class ApiSignaling final : public xbox::Signaling {
 public:
     ApiSignaling(xbox::StreamApi& api, std::string session) : api_(api), session_(std::move(session)) {}
@@ -114,6 +107,19 @@ private:
     xbox::StreamApi& api_;
     std::string session_;
 };
+
+void logVideoReceive(const XboxStats& stats, const char* sample) {
+    const auto& rtp = stats.videoRtp;
+    log::info("xbox-video", std::format(
+        "sample={} rtp_received={} rtp_pending_missing={} rtp_expired_missing={} rtp_recovered_reorder={} "
+        "rtp_duplicate={} rtp_outside_window={} rtp_sequence_resets={} au_received={} au_queue_evicted={} "
+        "au_waiting_keyframe={} pictures_decoded={} pictures_mailbox_overwritten={} pictures_interop_skipped={} decode_errors={} "
+        "keyframe_requests={} decode_queue={}/{} au_to_decode_ms={:.3f}",
+        sample, rtp.received, rtp.pendingMissing, rtp.expiredMissing, rtp.recoveredReorder, rtp.duplicate,
+        rtp.outsideWindow, rtp.sequenceResets, stats.units, stats.ingressEvicted, stats.waitingKeyframeDropped,
+        stats.decoded, stats.mailboxOverwritten, stats.interopSkipped, stats.decodeErrors, stats.keyframeRequests, stats.decodeQueueDepth,
+        stats.decodeQueueHighWater, stats.decodeQueueMs));
+}
 
 } // namespace
 
@@ -135,12 +141,14 @@ struct XboxSessionSource::Impl {
     std::condition_variable queueCv;
     std::deque<Unit> queue;
     bool stopDecode = false;
-    std::thread decodeThread, keepaliveThread;
+    std::thread decodeThread, keepaliveThread, inputThread;
     CaptureCompressedDecoder decoder;
     bool decoderOpen = false;
     std::atomic<bool> hardwareDecodeStatus{false}; // stats never inspect the worker-owned decoder
+    std::atomic<bool> softwareDecodeActive{false};
     AVFrame* dummyTarget = nullptr;
     unsigned width = 1920, height = 1080;
+    int keepaliveSeconds = 30;
     Clock::time_point lastKeyframeRequest{};
 
     struct Meta { int64_t pts,arrival; uint32_t rtp=0; int64_t submitted=0,decoded=0; };
@@ -160,6 +168,15 @@ struct XboxSessionSource::Impl {
 
     // Input and feedback
     std::mutex inputMutex;
+    using Native = std::variant<xbox::MouseFrame, xbox::KeyboardFrame>;
+    std::deque<Native> nativeEdges;
+    std::array<bool, 256> sentKeys{};
+    bool native = false;
+    uint8_t sentMouseButtons = 0;
+    std::deque<remoteplay::ControllerState> padEdges;
+    remoteplay::ControllerState physical;
+    Clock::time_point physicalAt{};
+    std::weak_ptr<remoteplay::MappedController> mapped;
     xbox::GamepadFrame lastPad;
     Clock::time_point lastPadSent{};
     bool padSent = false;
@@ -169,12 +186,22 @@ struct XboxSessionSource::Impl {
     Clock::time_point rumbleUntil{};
     bool rumbling = false;
 
-    std::atomic<uint64_t> units{0}, decoded{0}, dropped{0}, errors{0};
+    std::atomic<uint64_t> units{0}, decoded{0}, ingressEvicted{0}, waitingKeyframeDropped{0}, errors{0};
+    std::atomic<uint64_t> interopSkipped{0};
+    std::atomic<unsigned> queueDepth{0}, queueHighWater{0};
+    std::atomic<uint64_t> audioDiscarded{0};
     std::mutex statsMutex;
-    double decodeMs = 0;
+    double decodeMs = 0, decodeQueueMs = 0;
     mutable Clock::time_point rateStart = Clock::now();
     mutable uint64_t rateUnits = 0, rateDecoded = 0, rateBytes = 0;
     mutable double receivedFps = 0, decodedFps = 0, videoMbps = 0;
+
+    void releaseNative() {
+        nativeEdges.clear();
+        if (sentMouseButtons) nativeEdges.emplace_back(xbox::MouseFrame{});
+        for (size_t i = 1; i < sentKeys.size(); ++i)
+            if (sentKeys[i]) nativeEdges.emplace_back(xbox::KeyboardFrame{uint8_t(i), false});
+    }
 
     ~Impl() {
         if (dummyTarget) av_frame_free(&dummyTarget);
@@ -182,9 +209,14 @@ struct XboxSessionSource::Impl {
     }
 };
 
-XboxSessionSource::XboxSessionSource() : p_(std::make_unique<Impl>()) {}
+XboxSessionSource::XboxSessionSource() : p_(std::make_shared<Impl>()) {
+    frameEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
 
-XboxSessionSource::~XboxSessionSource() { close(); }
+XboxSessionSource::~XboxSessionSource() {
+    close();
+    if (frameEvent_) { CloseHandle(frameEvent_); frameEvent_ = nullptr; }
+}
 
 void XboxSessionSource::setState(XboxStats::State state, std::wstring message) {
     std::lock_guard lock(mutex_);
@@ -194,18 +226,22 @@ void XboxSessionSource::setState(XboxStats::State state, std::wstring message) {
 
 bool XboxSessionSource::connect(XboxConnectDesc desc) {
     close();
+    auto next = std::make_shared<Impl>();
     {
         std::lock_guard lock(mutex_);
         initialized_ = started_ = false;
         latest_.reset();
+        if (frameEvent_) ResetEvent(frameEvent_);
         view_.reset();
         sequence_ = skipped_ = 0;
         openFlagPending_ = true;
         stats_ = {};
         stats_.state = XboxStats::State::Starting;
+        stats_.controlOnly = desc.controlOnly;
         info_ = {};
+        next = p_.exchange(std::move(next));
     }
-    p_ = std::make_unique<Impl>();
+    next.reset();   // Retire the old decoder after releasing the snapshot lock.
     cancel_ = false;
     owner_ = std::jthread([this, request = std::move(desc)]() mutable { run(std::move(request)); });
     std::unique_lock lock(mutex_);
@@ -220,8 +256,16 @@ bool XboxSessionSource::connect(XboxConnectDesc desc) {
 }
 
 void XboxSessionSource::run(XboxConnectDesc desc) {
-    auto& p = *p_;
+    const auto session = p_.load();
+    auto& p = *session;
     p.desc = std::move(desc);
+    if (p.desc.controlOnly) {
+        p.rtc.preferVideoSize(1280, 720);
+    } else if (p.desc.resolution != xbox::StreamResolution::Auto) {
+        const auto [width, height] = xbox::streamExtent(p.desc.resolution);
+        p.rtc.preferVideoSize(width, height, true);
+        log::info("xbox", std::format("requested stream resolution {}x{}", width, height));
+    }
     const auto fail = [&](std::wstring message) {
         log::error("xbox", "connect failed");
         std::lock_guard lock(mutex_);
@@ -239,12 +283,33 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         const xbox::StreamingAccess access = p.desc.account->streamingAccess();
         p.http = xbox::makeWinHttpTransport(&cancel_);
         p.api = std::make_unique<xbox::StreamApi>(p.http, access.host, access.gsToken);
+        p.api->setProfile(p.desc.profile);
+        p.api->setTokenRefresh([this, &p]() -> std::string {
+            if (cancel_.load() || (p.desc.stopRequested && p.desc.stopRequested->load())) return {};
+            auto renewed = p.desc.account->tryRenewStreamingAccess(p.gsToken, *p.http);
+            if (!renewed) return {};
+            p.gsToken = renewed->gsToken;
+            return p.gsToken;
+        });
         p.host = access.host;
         p.gsToken = access.gsToken;
         log::info("xbox", "streaming region " + access.regionName + " host " + access.host);
 
         setState(XboxStats::State::Starting, L"正在唤醒主机并准备串流…");
-        p.sessionId = p.api->play(p.desc.serverId, p.desc.locale);
+        if (p.desc.controlOnly) p.desc.profile.tier = xbox::QualityTier::P720;
+        p.sessionId = p.desc.controlOnly
+            ? p.api->play(p.desc.serverId, p.desc.locale, true, p.desc.resolution)
+            : p.api->play(p.desc.serverId, p.desc.locale, p.desc.profile, p.desc.resolution);
+        {
+            std::lock_guard lock(mutex_);
+            stats_.qualityTier = int(p.desc.profile.tier);
+            stats_.transportEngine = 1;
+        }
+        p.softwareDecodeActive.store(p.desc.softwareDecode);
+        log::info("xbox", std::format("profile tier={} bitrateKbps={} stun={} fullTeredo={} softwareDecode={} d3d11Decode={}",
+            int(p.desc.profile.tier), p.desc.profile.videoBitrateKbps, p.desc.profile.useStun,
+            p.desc.profile.fullTeredo, p.desc.softwareDecode,
+            p.desc.d3d11Decode || p.desc.profile.decodeBackend == xbox::DecodeBackend::D3D11VA));
         log::info("xbox", "session " + p.sessionId);
         bool connectSent = false;
         const auto deadline = Clock::now() + std::chrono::seconds(120);
@@ -257,7 +322,7 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             if (state.state == "Failed") {
                 log::error("xbox", "session failed code=" + (state.errorCode.empty() ? std::string("?") : state.errorCode) +
                                    " message=" + (state.errorMessage.empty() ? std::string("?") : state.errorMessage));
-                fail(describeSessionFailure(state.errorCode, state.errorMessage));
+                fail(xbox::describeSessionFailure(state.errorCode, state.errorMessage));
                 return;
             }
             if (state.state == "ReadyToConnect" && !connectSent) {
@@ -270,18 +335,28 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
 
         setState(XboxStats::State::Connecting, L"正在建立连接…");
         xbox::WebRtcCallbacks callbacks;
-        callbacks.video = [this](std::vector<uint8_t>&& unit, uint32_t rtp, int64_t arrival) {
-            auto& q = *p_;
-            ++q.units;
-            std::lock_guard lock(q.queueMutex);
-            // Latency first: keep only a short backlog; a decoder that falls behind drops the oldest.
-            const auto lost = xbox::trimVideoInputs(q.queue, 8);
-            q.dropped += lost;
-            q.queue.push_back({std::move(unit), rtp, arrival, lost>0&&q.queue.empty()});
-            q.queueCv.notify_one();
-        };
-        callbacks.audio = [this](const uint8_t* data, size_t size, uint32_t rtp) {
-            auto& q = *p_;
+        if (p.desc.controlOnly) {
+            callbacks.videoKeepalive = [&p](uint32_t rtp, int64_t arrival) {
+                p.units.fetch_add(1, std::memory_order_relaxed);
+                p.rtc.videoPresented(rtp, arrival, arrival, arrival, arrival);
+            };
+        } else {
+            callbacks.video = [&p](std::vector<uint8_t>&& unit, uint32_t rtp, int64_t arrival) {
+                p.units.fetch_add(1, std::memory_order_relaxed);
+                std::lock_guard lock(p.queueMutex);
+                // Latency first: keep only a short backlog; a decoder that falls behind drops the oldest.
+                const auto lost = xbox::trimVideoInputs(p.queue, 8);
+                if (lost) p.ingressEvicted.fetch_add(lost, std::memory_order_relaxed);
+                p.queue.push_back({std::move(unit), rtp, arrival, lost > 0 && p.queue.empty()});
+                const unsigned depth = unsigned(p.queue.size());
+                p.queueDepth.store(depth, std::memory_order_relaxed);
+                if (depth > p.queueHighWater.load(std::memory_order_relaxed)) p.queueHighWater.store(depth, std::memory_order_relaxed);
+                p.queueCv.notify_one();
+            };
+        }
+        callbacks.audio = [this, &p](const uint8_t* data, size_t size, uint32_t rtp) {
+            auto& q = p;
+            if (q.desc.controlOnly) { q.audioDiscarded.fetch_add(1, std::memory_order_relaxed); return; }
             if (!q.audioReady || !q.opus) return;
             // Lost packets never reach this callback: time comes from RTP, not from
             // counting decoded samples, so a loss leaves a gap instead of pulling audio ahead.
@@ -300,9 +375,9 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             q.audioDiscontinuity = false;
             q.audioSamples += uint64_t(frames);
         };
-        callbacks.vibration = [this](const xbox::Vibration& v) {
+        callbacks.vibration = [&p](const xbox::Vibration& v) {
             if (v.gamepad != 0) return;
-            auto& q = *p_;
+            auto& q = p;
             std::lock_guard lock(q.feedbackMutex);
             q.feedback.rumble = true;
             q.feedback.left = uint8_t(std::min(100, int(v.leftMotor)) * 255 / 100);
@@ -316,8 +391,8 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             stats_.width = w;
             stats_.height = h;
         };
-        callbacks.ended = [this](const std::string& reason) {
-            auto& q = *p_;
+        callbacks.ended = [&p](const std::string& reason) {
+            auto& q = p;
             std::lock_guard lock(q.endMutex);
             if (q.ended.load()) return; // preserve the server's first, specific reason
             q.disconnectReason = reason;
@@ -328,10 +403,11 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         };
         p.rtc.setCallbacks(std::move(callbacks));
 
-        // Audio output: stereo float at 48 kHz.
+        // Controller-only sessions keep the WebRTC receive tracks but create
+        // no Opus decoder, video decode thread, or audio playback session.
         int opusError = 0;
-        p.opus = opus_decoder_create(48000, 2, &opusError);
-        if (p.opus && opusError == OPUS_OK) {
+        if (!p.desc.controlOnly) p.opus = opus_decoder_create(48000, 2, &opusError);
+        if (!p.desc.controlOnly && p.opus && opusError == OPUS_OK) {
             p.pcm.assign(5760 * 2, 0.f);
             sink::AudioFormat layout;
             layout.channels = 2;
@@ -340,32 +416,84 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             p.audioReady = audio_.configure(wave.Format, sizeof(wave)) && audio_.start();
             if (!p.audioReady) log::warn("xbox-audio", "the audio output could not be started; the stream continues without sound");
             else log::info("xbox-audio", "Opus stereo 48000 Hz: output worker started");
-        } else {
+        } else if (!p.desc.controlOnly) {
             log::error("xbox-audio", std::format("Opus decoder creation failed code={}", opusError));
         }
 
         ApiSignaling signaling(*p.api, p.sessionId);
         std::string error;
-        if (!p.rtc.start(signaling, &error)) {
+        if (!p.rtc.start(signaling, &error, std::chrono::seconds(20), p.desc.profile)) {
             // SDP/service failures happen before an ICE/UDP connection is attempted.
             // Keep the actual stage instead of diagnosing every failure as a firewall.
-            fail(L"Xbox 连接失败：" + widen(error));
+            fail(xbox::isIceOrTimeoutError(error)
+                ? xbox::describeIceOrConnectionFailure(error, 1)
+                : L"Xbox 连接失败：" + widen(error));
             return;
         }
-        if (!p.rtc.waitReady(std::chrono::seconds(10))) { fail(L"主机连上了，但没有完成握手。请重试。"); return; }
+        if (!p.rtc.waitReady(std::chrono::seconds(10))) { fail(xbox::describeHandshakeTimeout(1)); return; }
+
+        // The service's advisory pulse; keep the historical 30 s unless it asks for faster.
+        try {
+            const int pulse = p.api->keepAlivePulseInSeconds(p.sessionId);
+            if (pulse > 0) p.keepaliveSeconds = std::min(30, std::max(1, pulse / 2));
+        } catch (const std::exception& e) {
+            log::warn("xbox", std::string("configuration: ") + e.what());
+        }
+        if (!p.desc.controlOnly) {
+            if (p.desc.resolution != xbox::StreamResolution::Auto) {
+                const auto [vw, vh] = xbox::streamExtent(p.desc.resolution);
+                p.width = vw;
+                p.height = vh;
+            } else {
+                int vw = 1920, vh = 1080;
+                xbox::viewportForTier(p.desc.profile.tier, &vw, &vh);
+                p.width = unsigned(vw);
+                p.height = unsigned(vh);
+            }
+        }
+        // Hand token renewal to the keepalive worker so keepalive(id, renew) does not double-refresh.
+        p.api->setTokenRefresh({});
 
         // Decode and keepalive.
         p.stopDecode = false;
-        p.decodeThread = std::thread([this] { decodeLoop(); });
-        p.keepaliveThread = std::thread([this] {
-            auto& q = *p_;
-            auto next = Clock::now() + std::chrono::seconds(30);
-            while (!cancel_.load() && !q.ended.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                if (Clock::now() < next) continue;
-                next = Clock::now() + std::chrono::seconds(30);
+        if (!p.desc.controlOnly) p.decodeThread = std::thread([this] { decodeLoop(); });
+        p.keepaliveThread = std::thread([this, &p, cancelled, expiresAt = access.expiresAt]() mutable {
+            auto& q = p;
+            auto next = Clock::now() + std::chrono::seconds(q.keepaliveSeconds);
+            auto nextRenewal = Clock::time_point::min();
+            const auto nowUnix = [] {
+                return std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+            };
+            const xbox::StreamApi::RenewToken renew = [&]() -> std::string {
+                const auto now = Clock::now();
+                if (cancelled() || q.ended.load() || now < nextRenewal) return {};
+                nextRenewal = now + std::chrono::minutes(2);
                 try {
-                    q.api->keepalive(q.sessionId);
+                    auto renewed = q.desc.account->tryRenewStreamingAccess(q.gsToken, *q.http);
+                    if (!renewed) {
+                        nextRenewal = now + std::chrono::seconds(30);
+                        return {};
+                    }
+                    expiresAt = renewed->expiresAt;
+                    q.gsToken = std::move(renewed->gsToken);
+                    log::info("xbox", std::format("streaming lease refreshed; valid for {} s", expiresAt - nowUnix()));
+                    return q.gsToken;
+                } catch (const std::exception& e) {
+                    if (!cancelled()) log::warn("xbox", std::string("streaming lease renewal failed: ") + e.what());
+                    return {};
+                }
+            };
+            while (!cancelled() && !q.ended.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                if (cancelled() || q.ended.load()) break;
+                if (Clock::now() < next) continue;
+                next = Clock::now() + std::chrono::seconds(q.keepaliveSeconds);
+                try {
+                    if (expiresAt > 0 && nowUnix() >= expiresAt - 300) {
+                        if (auto token = renew(); !token.empty()) q.api->setToken(std::move(token));
+                    }
+                    q.api->keepalive(q.sessionId, renew);
                 } catch (const xbox::ServiceError& e) {
                     log::warn("xbox", std::format("keepalive HTTP {}", e.status));
                     if (e.status == 404) {
@@ -384,6 +512,8 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
             std::lock_guard lock(p.inputMutex);
             p.streaming = true;
         }
+        if (p.desc.gamepad) p.inputThread = std::thread([this] { sendInput(); });
+        if (p.desc.controlOnly) log::info("xbox-control", "ready; keepalive media discarded; decode and audio workers disabled");
         {
             std::lock_guard lock(mutex_);
             // A decoder startup failure can race this session-ready update.
@@ -411,7 +541,16 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         }
         ready_.notify_all();
         if (!p.ended.load()) log::info("xbox", "streaming");
-        while (!cancelled() && !p.ended.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        auto nextVideoStats = Clock::now() + std::chrono::seconds(5);
+        while (!cancelled() && !p.ended.load()) {
+            const auto now = Clock::now();
+            if (now >= nextVideoStats) {
+                logVideoReceive(stats(), "interval");
+                nextVideoStats = now + std::chrono::seconds(5);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        logVideoReceive(stats(), "end");
         if (p.ended.load()) {
             std::wstring reason;
             std::string code;
@@ -427,7 +566,8 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         }
     } catch (const xbox::ServiceError& e) {
         log::error("xbox", std::format("service error {} {}", e.status, e.what()));
-        std::wstring message = xbox::describeXboxError(e.body);
+        std::wstring message = xbox::describeServiceBodyFailure(e.body);
+        if (message.empty()) message = xbox::describeXboxError(e.body);
         if (message.empty()) {
             if (e.status == 401 || e.status == 403 || std::string(e.what()) == "sign-in expired") message = L"Xbox 登录已失效，请重新登录。";
             else message = std::format(L"Xbox 服务返回错误（HTTP {}）。", e.status);
@@ -436,9 +576,14 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
         else setState(XboxStats::State::Failed, std::move(message));
     } catch (const xbox::NetworkError& e) {
         log::error("xbox", std::string("network: ") + e.what());
-        std::wstring message = cancel_ ? L"已取消。" : L"连不上 Xbox 服务，请检查网络。（" + widen(e.what()) + L"）";
+        std::wstring message = cancel_ ? L"已取消。" : L"连不上 Xbox 服务，请检查网络、Windows 代理或 Clash TUN / 加速器分流设置。（" + widen(e.what()) + L"）";
         if (!initialized_) fail(std::move(message));
         else setState(XboxStats::State::Failed, std::move(message));
+        if (p.desc.controlOnly && !cancelled()) {
+            std::lock_guard lock(mutex_);
+            stats_.reconnectable = true;
+            stats_.disconnectReason = "connection lost";
+        }
     } catch (const std::exception& e) {
         log::error("xbox", std::string("session failed: ") + e.what());
         if (!initialized_) fail(L"Xbox 串流出错：" + widen(e.what()));
@@ -447,8 +592,11 @@ void XboxSessionSource::run(XboxConnectDesc desc) {
 }
 
 void XboxSessionSource::decodeLoop() {
-    auto& p = *p_;
+    const auto session = p_.load();
+    auto& p = *session;
     bool seenKeyframe = false, recovering = false, forceSoftware = p.desc.softwareDecode;
+    p.softwareDecodeActive.store(forceSoftware);
+    bool pendingInteropDrop = false;
     xbox::VideoDecodeRecovery recovery;
     int64_t lastPts = -1;
     uint32_t lastRtp = 0;
@@ -461,6 +609,16 @@ void XboxSessionSource::decodeLoop() {
         p.lastKeyframeRequest = now;
         p.rtc.requestKeyframe();
     };
+    const auto waitForKeyframe = [&] {
+        if (!recovery.keyframeWaitExpired(Clock::now())) {
+            requestKeyframe();
+            return true;
+        }
+        logVideoReceive(stats(), "keyframe-timeout");
+        setState(XboxStats::State::Failed, L"Xbox 串流持续未收到可用关键帧。请重新连接并保留日志。");
+        p.ended = true;
+        return false;
+    };
     log::info("xbox", "decode thread started");
     for (;;) {
         Impl::Unit unit;
@@ -470,6 +628,7 @@ void XboxSessionSource::decodeLoop() {
             if (p.stopDecode) break;
             unit = std::move(p.queue.front());
             p.queue.pop_front();
+            p.queueDepth.store(unsigned(p.queue.size()), std::memory_order_relaxed);
         }
         if (unit.inputLoss) {
             // A missing compressed AU invalidates H.264's reference chain.
@@ -482,12 +641,19 @@ void XboxSessionSource::decodeLoop() {
             requestKeyframe();
             log::warn("xbox-decode-recovery", "input queue lost access units; history reset, waiting for keyframe");
         }
-        if (!seenKeyframe && !startsDecoding(unit.data)) { ++p.dropped; requestKeyframe(); continue; }
+        if (!seenKeyframe && !startsDecoding(unit.data)) {
+            p.waitingKeyframeDropped.fetch_add(1, std::memory_order_relaxed);
+            if (!waitForKeyframe()) break;
+            continue;
+        }
         if (!p.decoderOpen) {
             p.decoder.setStreamProfile(true);
+            p.decoder.preserveSoftwareStreamExtent(true);
+            const bool useD3D11 = p.desc.d3d11Decode || p.desc.profile.decodeBackend == xbox::DecodeBackend::D3D11VA;
             if (!p.decoder.open(CaptureCodec::H264, p.width, p.height, nullptr, 0,
                                 forceSoftware ? nullptr : p.desc.decodeDevice.get(),
-                                forceSoftware ? nullptr : p.desc.decodeQueue.get())) {
+                                forceSoftware ? nullptr : p.desc.decodeQueue.get(),
+                                useD3D11 ? CaptureCompressedDecoder::HardwareMode::D3D11Retained : CaptureCompressedDecoder::HardwareMode::Default)) {
                 log::error("xbox", "no usable H.264 decoder");
                 setState(XboxStats::State::Failed, L"没有可用的 H.264 解码器。");
                 p.ended = true;
@@ -495,6 +661,7 @@ void XboxSessionSource::decodeLoop() {
             }
             p.decoderOpen = true;
             p.hardwareDecodeStatus.store(p.decoder.hardwareActive(), std::memory_order_relaxed);
+            p.softwareDecodeActive.store(!p.decoder.hardwareActive(), std::memory_order_relaxed);
             if (!p.dummyTarget) p.dummyTarget = allocNv12(16, 16);
             log::info("xbox", std::string("decoder ") + p.decoder.backendName());
         }
@@ -505,7 +672,8 @@ void XboxSessionSource::decodeLoop() {
         int64_t pts = (rtpHigh + int64_t(unit.rtp)) * 1000 / 9;
         if (pts <= lastPts) pts = lastPts + 166667;
         lastPts = pts;
-        metas.push_back({pts,unit.arrival,unit.rtp,host100ns(),0});
+        const auto submitted = host100ns();
+        metas.push_back({pts,unit.arrival,unit.rtp,submitted,0});
         if (metas.size() > 64) metas.pop_front();
 
         const auto begin = Clock::now();
@@ -515,9 +683,19 @@ void XboxSessionSource::decodeLoop() {
         bool hardware = false;
         const bool produced = target && p.decoder.decode(unit.data.data(), unit.data.size(), pts, target, &out, hardware);
         p.hardwareDecodeStatus.store(p.decoder.hardwareActive(), std::memory_order_relaxed);
+        p.softwareDecodeActive.store(!p.decoder.hardwareActive(), std::memory_order_relaxed);
         const double decodeMs = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
         if (!produced) {
             if (needsTarget && target) av_frame_free(&target);
+            if (p.decoder.waitingForInput() && p.decoder.surfaceBusy()) {
+                p.interopSkipped.fetch_add(1, std::memory_order_relaxed);
+                pendingInteropDrop = true;
+                // Decoder references advanced with this valid picture. Display
+                // pressure does not put the compressed stream back into IDR wait.
+                seenKeyframe = true;
+                recovery.picture();
+                continue;
+            }
             if (!p.decoder.waitingForInput()) {
                 ++p.errors;
                 seenKeyframe = false;
@@ -541,9 +719,14 @@ void XboxSessionSource::decodeLoop() {
                     p.hardwareDecodeStatus.store(false, std::memory_order_relaxed);
                     p.decoder.close();
                     p.decoderOpen = false;
-                    if (action == xbox::VideoDecodeRecoveryAction::UseSoftware) forceSoftware = true;
+                    if (action == xbox::VideoDecodeRecoveryAction::UseSoftware) {
+                        forceSoftware = true;
+                        p.softwareDecodeActive.store(true, std::memory_order_relaxed);
+                    }
                 }
                 requestKeyframe();
+            } else if (!seenKeyframe && !waitForKeyframe()) {
+                break;
             }
             continue;
         }
@@ -559,14 +742,19 @@ void XboxSessionSource::decodeLoop() {
         recovery.picture();
         seenKeyframe = true;
         if (unsigned(frame->width) != p.width || unsigned(frame->height) != p.height) {
+            log::info("xbox",std::format("decoded stream extent {}x{} replaces estimate {}x{} backend={}",
+                frame->width,frame->height,p.width,p.height,p.decoder.backendName()));
             p.width = unsigned(frame->width);
             p.height = unsigned(frame->height);
         }
 
-        Impl::Meta frameMeta{pts,unit.arrival,unit.rtp,host100ns(),host100ns()};
+        Impl::Meta frameMeta{pts,unit.arrival,unit.rtp,submitted,0};
         int64_t arrival = unit.arrival;
         const int64_t framePts = frame->pts != AV_NOPTS_VALUE ? frame->pts : pts;
-        for (const auto& meta : metas) if (meta.pts == framePts) { frameMeta=meta;arrival=meta.arrival;break; }
+        bool haveFrameMeta = false;
+        for (const auto& meta : metas) if (meta.pts == framePts) {
+            frameMeta=meta;arrival=meta.arrival;haveFrameMeta=true;break;
+        }
         frameMeta.pts=framePts;frameMeta.decoded=host100ns();
 
         pipeline::FramePacket packet{};
@@ -585,6 +773,10 @@ void XboxSessionSource::decodeLoop() {
         packet.colorInfo = pipeline::resolveFrameColor(*frame, fallback);
         packet.colorInfo.pixelFormat = pixelFormatOf(*frame);
         if (packet.colorInfo.pixelFormat == pipeline::SourcePixelFormat::Unknown) { ++p.errors; continue; }
+        if (frame->format == AV_PIX_FMT_D3D11 && !p.decoder.hardwareSurface(packet.hardwareSurface)) {
+            ++p.errors;
+            continue;
+        }
 
         SourceInfo info;
         {
@@ -594,8 +786,12 @@ void XboxSessionSource::decodeLoop() {
             stats_.height = unsigned(frame->height);
         }
         info.color = packet.colorInfo;
-        info.hardwareDecodeActive = frame->format == AV_PIX_FMT_D3D12;
-        info.videoDecodePath = info.hardwareDecodeActive ? "d3d12va" : "software";
+        info.hardwareDecodeActive = hardware;
+        info.videoDecodePath = hardware ? p.decoder.backendName() : "software";
+        if (pendingInteropDrop) {
+            packet.flags |= static_cast<pipeline::FrameFlags>(pipeline::FrameFlagBits::Drop);
+            pendingInteropDrop = false;
+        }
         if (info.width != unsigned(frame->width) || info.height != unsigned(frame->height)) {
             info.width = unsigned(frame->width);
             info.height = unsigned(frame->height);
@@ -610,6 +806,7 @@ void XboxSessionSource::decodeLoop() {
         {
             std::lock_guard lock(p.statsMutex);
             p.decodeMs = movingAverage(p.decodeMs, decodeMs);
+            if (haveFrameMeta) p.decodeQueueMs = movingAverage(p.decodeQueueMs, double(frameMeta.submitted - frameMeta.arrival) / 10000.0);
         }
         ++p.decoded;
         publish(std::move(frame), packet, info);
@@ -631,6 +828,7 @@ void XboxSessionSource::publish(std::shared_ptr<AVFrame> frame, const pipeline::
         item.packet.flags |= static_cast<pipeline::FrameFlags>(pipeline::FrameFlagBits::Drop);
     }
     latest_ = std::move(item);
+    if (frameEvent_) SetEvent(frameEvent_);
 }
 
 SourceReadStatus XboxSessionSource::read(pipeline::FramePacket& packet, const AVFrame** frame) {
@@ -642,20 +840,21 @@ SourceReadStatus XboxSessionSource::read(pipeline::FramePacket& packet, const AV
     info_ = latest_->info;
     view_ = std::move(latest_->frame);
     latest_.reset();
+    if (frameEvent_) ResetEvent(frameEvent_);
     if (frame) *frame = view_.get();
     return SourceReadStatus::Frame;
 }
 
 void XboxSessionSource::videoPresented(double ptsMs, int64_t host, bool sourceFrame) {
     std::optional<int64_t> arrival;
-    if (p_) {
-        std::lock_guard lock(p_->presentedMutex);
+    if (const auto session = p_.load()) {
+        std::lock_guard lock(session->presentedMutex);
         const int64_t pts100 = int64_t(ptsMs * 10000.0);
-        for (const auto& meta : p_->presented) if (std::llabs(meta.pts - pts100) < 5) {
+        for (const auto& meta : session->presented) if (std::llabs(meta.pts - pts100) < 5) {
             arrival=meta.arrival;
             // A generated midpoint can coincide with a decoded-but-dropped
             // source PTS. Never acknowledge it as that original console frame.
-            if(sourceFrame)p_->rtc.videoPresented(meta.rtp,meta.arrival,meta.submitted,meta.decoded,host);
+            if(sourceFrame)session->rtc.videoPresented(meta.rtp,meta.arrival,meta.submitted,meta.decoded,host);
             break;
         }
     }
@@ -663,23 +862,124 @@ void XboxSessionSource::videoPresented(double ptsMs, int64_t host, bool sourceFr
 }
 
 void XboxSessionSource::controller(const remoteplay::ControllerState& state) {
-    if (!p_) return;
-    auto& p = *p_;
-    const xbox::GamepadFrame frame = xbox::gamepadFromController(state);
+    const auto session = p_.load();
+    auto& p = *session;
     std::lock_guard lock(p.inputMutex);
     if (!p.streaming.load() || !p.desc.gamepad) return;
-    const auto now = Clock::now();
-    if (p.padSent && frame == p.lastPad && now - p.lastPadSent < std::chrono::milliseconds(33)) return;
-    p.rtc.sendGamepad(frame);
-    p.lastPad = frame;
-    p.lastPadSent = now;
-    p.padSent = true;
+    p.physicalAt = Clock::now();
+    if (!state.inputActive) { p.physical = {}; p.padEdges.clear(); return; }
+    const auto& previous = p.padEdges.empty() ? p.physical : p.padEdges.back();
+    if (xbox::gamepadFromController(previous) == xbox::gamepadFromController(state)) return;
+    if (p.padEdges.size() >= 16) { p.padEdges.clear(); p.padEdges.push_back({}); }
+    p.padEdges.push_back(state);
+}
+void XboxSessionSource::setMappedController(std::weak_ptr<remoteplay::MappedController> mapped, bool native) {
+    const auto p = p_.load();
+    std::lock_guard lock(p->inputMutex);
+    if (p->native) p->releaseNative();
+    p->native = native;
+    p->mapped = std::move(mapped);
+}
+void XboxSessionSource::resyncGamepad() {
+    const auto session = p_.load();
+    if (!session) return;
+    auto& p = *session;
+    if (!p.streaming.load() || p.ended.load() || cancel_.load()) return;
+    if (p.rtc.resyncGamepad()) {
+        std::lock_guard lock(p.inputMutex);
+        p.padSent = false;
+    }
+}
+void XboxSessionSource::nativeKey(xbox::KeyboardFrame frame) {
+    const auto p = p_.load();
+    std::lock_guard lock(p->inputMutex);
+    if (!p->native || !p->streaming) return;
+    if (p->nativeEdges.size() >= 320) p->releaseNative();
+    p->nativeEdges.emplace_back(frame);
+}
+void XboxSessionSource::nativeMouse(xbox::MouseFrame frame) {
+    const auto p = p_.load();
+    std::lock_guard lock(p->inputMutex);
+    if (!p->native || !p->streaming) return;
+    if (!p->nativeEdges.empty()) {
+        auto* last = std::get_if<xbox::MouseFrame>(&p->nativeEdges.back());
+        if (last && last->buttons == frame.buttons && last->relative == frame.relative) {
+            last->x += frame.x;
+            last->y += frame.y;
+            last->wheelX += frame.wheelX;
+            last->wheelY += frame.wheelY;
+            return;
+        }
+    }
+    if (p->nativeEdges.size() >= 320) p->releaseNative();
+    p->nativeEdges.emplace_back(frame);
+}
+
+void XboxSessionSource::sendInput() {
+    auto& p = *p_.load();
+    const auto timer = std::unique_ptr<void, decltype(&CloseHandle)>(
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS), &CloseHandle);
+    auto due = Clock::now();
+    const auto sendNative = [&p](const Impl::Native& event) {
+        if (const auto* mouse = std::get_if<xbox::MouseFrame>(&event)) p.rtc.sendMouse(*mouse);
+        else p.rtc.sendKeyboard(std::get<xbox::KeyboardFrame>(event));
+    };
+    while (!cancel_ && !p.ended) {
+        p.rtc.tickControl();
+        const auto now = Clock::now();
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+        remoteplay::ControllerState state;
+        std::shared_ptr<remoteplay::MappedController> mapped;
+        std::array<Impl::Native, 16> nativeEvents;
+        size_t nativeCount = 0;
+        bool native = false;
+        {
+            std::lock_guard lock(p.inputMutex);
+            if (now - p.physicalAt > std::chrono::milliseconds(100)) { p.physical = {}; p.padEdges.clear(); }
+            if (!p.padEdges.empty()) { p.physical = p.padEdges.front(); p.padEdges.pop_front(); }
+            state = p.physical;
+            mapped = p.mapped.lock();
+            if (p.native && (!mapped || !mapped->hasFocus())) {
+                p.native = false;
+                p.releaseNative();
+            }
+            native = p.native;
+            while (!p.nativeEdges.empty() && nativeCount < nativeEvents.size()) {
+                const auto event = p.nativeEdges.front();
+                p.nativeEdges.pop_front();
+                if (const auto* key = std::get_if<xbox::KeyboardFrame>(&event)) p.sentKeys[key->key] = key->pressed;
+                else p.sentMouseButtons = std::get<xbox::MouseFrame>(event).buttons;
+                nativeEvents[nativeCount++] = event;
+            }
+        }
+        const auto frame = xbox::gamepadFromController(native ? remoteplay::ControllerState{} :
+            mapped ? mapped->sample(us, state) : state);
+        if (!p.padSent || frame != p.lastPad || now - p.lastPadSent >= std::chrono::milliseconds(33)) {
+            p.rtc.sendGamepad(frame);
+            p.lastPad = frame;
+            p.lastPadSent = now;
+            p.padSent = true;
+        }
+        for (size_t i = 0; i < nativeCount; ++i) sendNative(nativeEvents[i]);
+        const auto end = Clock::now();
+        do { due += std::chrono::milliseconds(4); } while (due <= end);
+        LARGE_INTEGER delay;
+        delay.QuadPart = -std::max<int64_t>(10, std::chrono::duration_cast<std::chrono::nanoseconds>(due - end).count() / 100);
+        if (timer && SetWaitableTimer(timer.get(), &delay, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(timer.get(), 10);
+        else std::this_thread::sleep_until(due);
+    }
+    p.rtc.sendGamepad(xbox::GamepadFrame{});
+    std::lock_guard lock(p.inputMutex);
+    p.streaming = false;
+    p.releaseNative();
+    for (const auto& event : p.nativeEdges) sendNative(event);
 }
 
 remoteplay::ControllerFeedback XboxSessionSource::takeFeedback() {
     remoteplay::ControllerFeedback out;
-    if (!p_) return out;
-    auto& p = *p_;
+    const auto session = p_.load();
+    auto& p = *session;
     std::lock_guard lock(p.feedbackMutex);
     if (p.feedbackPending) {
         out = p.feedback;
@@ -695,25 +995,40 @@ remoteplay::ControllerFeedback XboxSessionSource::takeFeedback() {
 
 XboxStats XboxSessionSource::stats() const {
     XboxStats s;
+    std::shared_ptr<Impl> session;
     {
         std::lock_guard lock(mutex_);
         s = stats_;
+        s.mailboxOverwritten = skipped_;
+        session = p_.load();
     }
-    if (!p_) return s;
-    auto& p = *p_;
+    auto& p = *session;
     s.units = p.units.load();
     s.decoded = p.decoded.load();
-    s.dropped = p.dropped.load() + skipped();
+    s.ingressEvicted = p.ingressEvicted.load(std::memory_order_relaxed);
+    s.waitingKeyframeDropped = p.waitingKeyframeDropped.load(std::memory_order_relaxed);
+    s.interopSkipped = p.interopSkipped.load(std::memory_order_relaxed);
+    s.dropped = s.ingressEvicted + s.waitingKeyframeDropped + s.mailboxOverwritten + s.interopSkipped;
+    s.decodeQueueDepth = p.queueDepth.load(std::memory_order_relaxed);
+    s.decodeQueueHighWater = p.queueHighWater.load(std::memory_order_relaxed);
+    s.audioPacketsDiscarded = p.audioDiscarded.load(std::memory_order_relaxed);
     s.decodeErrors = p.errors.load();
     s.hardwareDecode = p.hardwareDecodeStatus.load(std::memory_order_relaxed);
+    s.softwareDecodeActive = p.softwareDecodeActive.load(std::memory_order_relaxed);
+    s.transportEngine = 1;
     const xbox::WebRtcStats r = p.rtc.stats();
     s.keyframeRequests = r.keyframeRequests;
+    s.nacksSent = r.nacksSent;
+    s.packetsRecovered = r.packetsRecovered;
+    s.framesDroppedIncomplete = r.framesDroppedIncomplete;
+    s.videoRtp = r.videoRtp;
     s.rttMs = r.rttMs;
     std::lock_guard lock(p.statsMutex);
     s.decodeMs = p.decodeMs;
+    s.decodeQueueMs = p.decodeQueueMs;
     const auto now = Clock::now();
     const double seconds = std::chrono::duration<double>(now - p.rateStart).count();
-    if (seconds >= 1.0) {
+    if (seconds >= 1.0 && s.units >= p.rateUnits && s.decoded >= p.rateDecoded && r.videoBytes >= p.rateBytes) {
         p.receivedFps = double(s.units - p.rateUnits) / seconds;
         p.decodedFps = double(s.decoded - p.rateDecoded) / seconds;
         p.videoMbps = double(r.videoBytes - p.rateBytes) * 8.0 / seconds / 1e6;
@@ -728,7 +1043,11 @@ XboxStats XboxSessionSource::stats() const {
     return s;
 }
 
-uint64_t XboxSessionSource::unitsReceived() const { return p_ ? p_->units.load() : 0; }
+uint64_t XboxSessionSource::unitsReceived() const { return p_.load()->units.load(); }
+bool XboxSessionSource::inputReady() const {
+    const auto p = p_.load();
+    return p->streaming && !p->ended && p->desc.gamepad && !cancel_;
+}
 
 uint64_t XboxSessionSource::skipped() const {
     std::lock_guard lock(mutex_);
@@ -738,12 +1057,10 @@ uint64_t XboxSessionSource::skipped() const {
 void XboxSessionSource::close() noexcept {
     cancel_ = true;
     if (owner_.joinable()) owner_.join();
-    if (p_) {
-        auto& p = *p_;
-        {
-            std::lock_guard lock(p.inputMutex);
-            if (p.streaming.exchange(false) && p.padSent) p.rtc.sendGamepad(xbox::GamepadFrame{});   // release everything on the console
-        }
+    if (const auto session = p_.load()) {
+        auto& p = *session;
+        if (p.inputThread.joinable()) p.inputThread.join();
+        p.streaming = false;
         {
             std::lock_guard lock(p.queueMutex);
             p.stopDecode = true;
@@ -754,19 +1071,20 @@ void XboxSessionSource::close() noexcept {
         p.rtc.close();
         p.hardwareDecodeStatus.store(false, std::memory_order_relaxed);
         if (p.decoderOpen) { p.decoder.close(); p.decoderOpen = false; }
-        // End the console session so the next start does not find it busy (best effort, short timeout).
-        // The session's own transport is cancelled by now, and teardown must not wait on the network:
-        // a detached request with its own transport and copies of what it needs.
+        // Use a fresh transport because the session's own transport is cancelled.
+        // The capture-side supervisor waits for this bounded DELETE before
+        // handing the host's one session slot to complete Xbox streaming.
         if (p.api && !p.sessionId.empty()) {
-            std::thread([host = p.host, token = p.gsToken, id = p.sessionId] {
+            const auto endSession = [host = p.host, token = p.gsToken, id = std::exchange(p.sessionId, {})] {
                 try {
                     xbox::StreamApi(xbox::makeWinHttpTransport(), host, token).stop(id);
                     log::info("xbox", "session " + id + " stopped");
                 } catch (const std::exception& e) {
                     log::warn("xbox", std::string("session stop: ") + e.what());
                 }
-            }).detach();
-            p.sessionId.clear();
+            };
+            if (p.desc.controlOnly) endSession();
+            else std::thread(endSession).detach();
         }
     }
     audio_.stop();

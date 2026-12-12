@@ -5,7 +5,13 @@
 #include <vector>
 
 namespace veyra::diagnostics {
-enum class TraceKind { Submitted, Ready, Present, Gpu, Reset, Cancelled, FrameReady, Discarded, XessSleep, XessBind, XessPresent, ProviderOutput, ProviderDeadline };
+enum class TraceKind { Submitted, Ready, Present, Gpu, Reset, Cancelled, FrameReady, Discarded, XessSleep, XessBind, XessPresent, ProviderOutput, ProviderDeadline,
+    Source, SourceSkipped, Cpu, GpuUnavailable,
+    // 性能诊断 additions; appended so earlier numeric values stay unchanged.
+    Mark,
+    // GPU/host clock pair from ID3D12CommandQueue::GetClockCalibration: gpuBegin is the
+    // queue timestamp, host100ns the same instant on the trace clock, stage the queue.
+    GpuClock, Wake, GpuSubmit, GpuDependency };
 inline const char* traceKindName(TraceKind kind) {
     switch(kind){
     case TraceKind::Submitted:return "Submitted";
@@ -21,6 +27,15 @@ inline const char* traceKindName(TraceKind kind) {
     case TraceKind::XessPresent:return "XessPresent";
     case TraceKind::ProviderOutput:return "ProviderOutput";
     case TraceKind::ProviderDeadline:return "ProviderDeadline";
+    case TraceKind::Source:return "Source";
+    case TraceKind::SourceSkipped:return "SourceSkipped";
+    case TraceKind::Cpu:return "Cpu";
+    case TraceKind::GpuUnavailable:return "GpuUnavailable";
+    case TraceKind::Mark:return "Mark";
+    case TraceKind::GpuClock:return "GpuClock";
+    case TraceKind::Wake:return "Wake";
+    case TraceKind::GpuSubmit:return "GpuSubmit";
+    case TraceKind::GpuDependency:return "GpuDependency";
     }
     return "Unknown";
 }
@@ -39,6 +54,14 @@ struct FrameTraceEvent {
     double entryDeviationMs=0,returnDeviationMs=0;
     uint32_t queueDepth=0;
     bool mediaDeviationValid=false;
+    // Wake: host100ns is the OS wait return (or the final deadline check),
+    // deadlineHost is the armed expiration. arrivalHost/processHost bracket
+    // arming the timer, presentEndHost is the owner after the optional spin
+    // tail, sourceAHost is the scheduler's target presentation wake.
+    // GpuSubmit: arrivalHost is list-close entry; host100ns/processHost
+    // bracket ExecuteCommandLists. fence is the signal following that list.
+    // GpuDependency: host100ns/processHost bracket Queue::Wait enqueue;
+    // fence is the dependency target, sourceA its completed value at entry.
     // Provider instance disambiguates cycles across rebuilds. A preparation
     // cycle is not a source ID; several queued sources can share it.
     uint64_t providerInstance=0;
@@ -47,7 +70,19 @@ struct FrameTraceEvent {
     int64_t providerScheduleBeginHost=0;
     bool providerFenceSampled=false;
     uint64_t providerFenceBefore=0,providerFenceAtDeadline=0,providerFenceTarget=0;
+    // Private recorder labels point to static strings. Never include a title,
+    // filename or other source data in these categorical fields.
+    const char* frameKind="";
+    const char* stage="";
+    int64_t arrivalHost=0,deadlineHost=0;
+    uint64_t sourceA=0;
+    int64_t sourceAHost=0;
+    uint64_t gpuBegin=0,gpuEnd=0,gpuFrequency=0;
+    int64_t presentCallHost=0;
 };
+bool privateFrameTraceActive() noexcept;
+bool detailedTimingTraceActive() noexcept;
+void recordPrivateFrame(const FrameTraceEvent&) noexcept;
 // Owned by the logger, independent of the deduplicated error history. No
 // allocation, formatting or disk I/O occurs when an event is recorded.
 class FrameTrace {

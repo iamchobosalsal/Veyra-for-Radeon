@@ -18,12 +18,12 @@ HRESULT createNativeCaptureSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMedi
 // requirements. The selected allocator is still retained after NotifyAllocator.
 // videoBuffers is the same advisory count used on the producer pin. onRun
 // receives the graph's actual stream-zero reference, not the wall time at Run().
-HRESULT createNativeCaptureSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMediaSample*)>,Microsoft::WRL::ComPtr<IBaseFilter>&,Microsoft::WRL::ComPtr<IPin>&,CaptureAllocatorMode,long videoBuffers=3,std::function<void(REFERENCE_TIME)> onRun={});
+HRESULT createNativeCaptureSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMediaSample*)>,Microsoft::WRL::ComPtr<IBaseFilter>&,Microsoft::WRL::ComPtr<IPin>&,CaptureAllocatorMode,long requestedBuffers=0,std::function<void(REFERENCE_TIME)> onRun={});
 HRESULT createNativeAudioSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMediaSample*)>,Microsoft::WRL::ComPtr<IBaseFilter>&,Microsoft::WRL::ComPtr<IPin>&);
 HRESULT createBitstreamAudioSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMediaSample*)>,Microsoft::WRL::ComPtr<IBaseFilter>&,Microsoft::WRL::ComPtr<IPin>&);
 // Compressed (MJPEG/H.264/HEVC/...) variant: carries the driver payload without
 // a pixel-layout contract; decoding happens in our own backend.
-HRESULT createCompressedCaptureSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMediaSample*)>,Microsoft::WRL::ComPtr<IBaseFilter>&,Microsoft::WRL::ComPtr<IPin>&,std::function<void(REFERENCE_TIME)> onRun={});
+HRESULT createCompressedCaptureSink(const AM_MEDIA_TYPE&,std::function<HRESULT(IMediaSample*)>,Microsoft::WRL::ComPtr<IBaseFilter>&,Microsoft::WRL::ComPtr<IPin>&,long requestedBuffers=0,std::function<void(REFERENCE_TIME)> onRun={});
 // Advisory request on the upstream output pin, before ConnectDirect. Failure
 // does not invalidate the device; callers retain the compatible connection.
 HRESULT suggestCaptureAudioBuffering(IPin*,const WAVEFORMATEX&);

@@ -8,15 +8,136 @@
 #include "veyra/engine/EngineController.h"
 #include "veyra/engine/EffectChain.h"
 #include "../../apps/veyra/ui/LiveStatusHistory.h"
+#include "../../apps/veyra/ui/GpuAdapterFilter.h"
+#include "veyra/sink/AnnexBParameterSets.h"
 #include "veyra/sink/AudioGain.h"
 #include "veyra/engine/PreviewView.h"
 #include "veyra/source/CaptureAudioClock.h"
 #include "veyra/source/DeckLinkInputConnection.h"
 #include "veyra/ui/InterfaceRenderer.h"
+#include "../../src/ui/StartupFullscreenRequest.h"
+#include "../../src/ui/LoginStartup.h"
 #include <iostream>
 #include <vector>
 #include <stdexcept>
 void require(bool value,const char* why){if(!value)throw std::runtime_error(why);}
+
+void loginStartupContracts(const std::filesystem::path& output) {
+    namespace fs = std::filesystem;
+    namespace startup = veyra::ui::login_startup;
+    using namespace veyra::portable;
+
+    const auto dir = fs::absolute(output).lexically_normal().make_preferred() /
+        (L"login-startup-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const auto package = dir / L"Veyra 便携版";
+    const auto version = package / versionsFolder / L"2.2.1" / playerName;
+    const auto nextVersion = package / versionsFolder / L"2.2.2-012345abcdef" / playerName;
+    const auto launcher = package / launcherName;
+    const auto standalone = dir / L"Standalone" / playerName;
+    fs::create_directories(version.parent_path());
+    fs::create_directories(nextVersion.parent_path());
+    fs::create_directories(standalone.parent_path());
+    std::ofstream(package / packageMarker, std::ios::binary) << "VEYRA_PORTABLE_V1\nNVIDIA\n";
+    std::ofstream(launcher, std::ios::binary).put('v');
+    std::ofstream(standalone, std::ios::binary).put('v');
+
+    require(startup::executableForPlayer(version) == launcher && startup::executableForPlayer(nextVersion) == launcher,
+            "update or rollback keeps the same root launcher");
+    const auto stablePlayer = package / activeFolder / playerName;
+    fs::create_directories(stablePlayer.parent_path());
+    std::ofstream(stablePlayer, std::ios::binary).put('v');
+    require(startup::executableForPlayer(stablePlayer) == stablePlayer,
+            "v2 app/ requires current-version.txt before resolving to the root launcher");
+    std::ofstream(package / versionState, std::ios::binary) << "2.2.4\n\n";
+    require(startup::executableForPlayer(stablePlayer) == launcher,
+            "v2 app/ portable layout with current-version.txt resolves to the root launcher");
+    require(activeVersionDirectory(package, installedVersions(package)) == package / activeFolder,
+            "v2 app/ activates when no same-version legacy versions/ directory shadows it");
+    require(startup::executableForPlayer(standalone) == standalone, "standalone resolves its actual player");
+    const auto command = startup::commandFor(launcher);
+    const auto standaloneCommand = startup::commandFor(standalone);
+    require(command == L"\"" + launcher.wstring() + L"\"", "the command quotes the Unicode path and contains no arguments");
+    require(startup::commandFor(playerName).empty(), "do not register a path that depends on the login working directory");
+
+    struct PrivateHive {
+        HKEY handle = nullptr;
+        ~PrivateHive() { if (handle) RegCloseKey(handle); }
+    } hive;
+    require(RegLoadAppKeyW((dir / L"private.hiv").c_str(), &hive.handle, KEY_ALL_ACCESS, REG_PROCESS_APPKEY, 0) == ERROR_SUCCESS,
+            "open a process-private test hive on disk");
+    const auto key = hive.handle;
+    const auto entry = [&] { return startup::entryStatus(key, command); };
+    const auto toggle = [&](bool enabled) { return startup::setEnabled(key, launcher, enabled); };
+    require(entry() == ERROR_FILE_NOT_FOUND && toggle(false) == ERROR_SUCCESS && entry() == ERROR_FILE_NOT_FOUND,
+            "a fresh login setting is off and turning it off is a no-op");
+    require(toggle(true) == ERROR_SUCCESS && toggle(true) == ERROR_SUCCESS && entry() == ERROR_SUCCESS,
+            "enable registers the exact command and is idempotent");
+    require(startup::entryStatus(key, standaloneCommand) == ERROR_ALREADY_EXISTS &&
+            startup::setEnabled(key, standalone, true) == ERROR_ALREADY_EXISTS &&
+            startup::setEnabled(key, standalone, false) == ERROR_SUCCESS && entry() == ERROR_SUCCESS,
+            "another copy cannot replace or remove the owner");
+
+    constexpr DWORD extra = 42;
+    require(RegSetKeyValueW(key, startup::runKey, L"Other app", REG_DWORD, &extra, sizeof(extra)) == ERROR_SUCCESS,
+            "seed an unrelated startup entry in the private hive");
+    require(toggle(false) == ERROR_SUCCESS && toggle(false) == ERROR_SUCCESS && entry() == ERROR_FILE_NOT_FOUND,
+            "disable removes the owner's command and is idempotent");
+    DWORD unchanged = 0, bytes = sizeof(unchanged);
+    require(RegGetValueW(key, startup::runKey, L"Other app", RRF_RT_REG_DWORD, nullptr, &unchanged, &bytes) == ERROR_SUCCESS &&
+            unchanged == extra, "other startup entries are left alone");
+
+    require(RegSetKeyValueW(key, startup::runKey, startup::valueName, REG_EXPAND_SZ, command.c_str(),
+                            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS,
+            "seed a value not created by Veyra");
+    require(entry() == ERROR_ALREADY_EXISTS && toggle(true) == ERROR_ALREADY_EXISTS &&
+            toggle(false) == ERROR_SUCCESS && entry() == ERROR_ALREADY_EXISTS,
+            "a value of a different type stays intact");
+    require(RegDeleteKeyValueW(key, startup::runKey, startup::valueName) == ERROR_SUCCESS, "reset the private fixture");
+    require(startup::setEnabled(key, package / L"missing.exe", true) == ERROR_FILE_NOT_FOUND && entry() == ERROR_FILE_NOT_FOUND,
+            "missing launcher cannot create an unusable entry");
+    const auto longPath = package / (std::wstring(245, L'a') + L".exe");
+    require(startup::setEnabled(key, longPath, true) == ERROR_FILENAME_EXCED_RANGE && entry() == ERROR_FILE_NOT_FOUND,
+            "commands beyond the Windows Run limit are reported and never saved");
+    std::cout << "PASS login startup: process-private hive, Unicode launcher, ownership, on/off, missing file and path limit\n";
+}
+
+void startupFullscreenContracts() {
+    using veyra::ui::StartupFullscreenRequest;
+    StartupFullscreenRequest resume;
+    require(!resume.take(1, false, true, 1), "startup fullscreen defaults off");
+    require(resume.arm() && resume.awaitingSession(), "an automatic request can wait for async open");
+    require(!resume.take(1, false, true, 1), "a frame before the resume opens cannot satisfy it");
+    resume.bind(2);
+    resume.bind(3);
+    require(resume.hasSession() && !resume.awaitingSession(), "the request binds exactly one session");
+    require(!resume.take(1, true, true, 1), "late shutdown of the previous session is ignored");
+    require(!resume.take(2, false, true, 0), "playing without an actual present waits");
+    require(!resume.take(2, false, true, 1), "a cached present from another session cannot trigger fullscreen");
+    require(!resume.take(2, false, false, 2), "a paused source remains in its current view");
+    require(resume.take(2, false, true, 2), "first real present of the resumed session enters fullscreen");
+    require(!resume.take(2, false, true, 2) && !resume.arm(), "startup fullscreen is a one-shot request");
+
+    StartupFullscreenRequest stopped;
+    require(stopped.arm(), "arm a delayed source");
+    stopped.cancel();
+    stopped.bind(4);
+    require(!stopped.awaitingSession() && !stopped.take(4, false, true, 4), "stop before async completion bars a stale open");
+
+    StartupFullscreenRequest manual;
+    manual.cancel();
+    require(!manual.arm(), "a manual source selected before the startup timer wins");
+
+    StartupFullscreenRequest replaced;
+    require(replaced.arm(), "arm a source before it is replaced");
+    replaced.bind(5);
+    require(!replaced.take(6, false, true, 6) && !replaced.take(5, false, true, 5), "a newer session invalidates the request");
+
+    StartupFullscreenRequest failed;
+    require(failed.arm(), "arm a source before it fails");
+    failed.bind(7);
+    require(!failed.take(7, true, true, 7) && !failed.take(7, false, true, 7), "terminal state wins even if a frame was submitted");
+}
+
 // Judge intentional rate changes against policy, never against measured output.
 void outputRateContracts(){
     using namespace veyra;
@@ -52,6 +173,10 @@ void outputRateContracts(){
     h={};s=live();s.captureFps=40;s.applied.content=engine::ContentRate::Auto;s.contentFps=20;
     s.metrics.flow.presentSubmitFps=20;settle(h,s,20);
     require(!h.overloaded&&h.inputLimited&&std::wstring(h.rateStatus(s))==L"输入帧率不足","dedup never hides a deficient input");
+    s.applied.multiplier=2;s.fgBudgetLimited=true;
+    settle(h,s,20);
+    require(h.fgScheduleLimited(s)&&std::wstring(h.rateStatus(s))==L"输入帧率不足",
+            "an input warning still exposes a concurrent frame generation reduction");
     h={};s=live();s.applied.multiplier=4;s.presentationEffective.display=engine::DisplaySync::Vsync;
     s.metrics.flow.presentSubmitFps=60;settle(h,s,0,{60});
     require(h.output.targetFps==60&&h.output.displayLimited&&!h.overloaded,"VSync target is bounded by the actual display");
@@ -122,6 +247,17 @@ static void interfaceRendererContracts(){
     for(bool gpu:{false,true})for(bool forced:{false,true}){
         d=decide(gpu,true,true,true,false,forced);
         require(d.software&&d.reason==R::ObsGameCapture&&!d.overlayCompat,"OBS game capture always draws in software");
+        using Mode=veyra::ui::ObsCompatibility;
+        using veyra::ui::obsCompatibilityEnabled;
+        using veyra::ui::obsCompatibilityMode;
+        require(obsCompatibilityMode("",std::nullopt)==Mode::Automatic,"fresh streaming compatibility uses Auto");
+        require(obsCompatibilityMode("",true)==Mode::On&&obsCompatibilityMode("",false)==Mode::Off,
+                "old explicit OBS preferences retain their setting");
+        require(obsCompatibilityMode("auto",false)==Mode::Automatic&&obsCompatibilityMode("off",true)==Mode::Off,
+                "new streaming preference takes precedence over the old switch");
+        require(!obsCompatibilityEnabled(Mode::Automatic,false)&&obsCompatibilityEnabled(Mode::Automatic,true)&&
+                obsCompatibilityEnabled(Mode::On,false)&&!obsCompatibilityEnabled(Mode::Off,true),
+                "Auto, On and Off cover real OBS start and stop");
     }
     d=decide(false,false,true,true,false,false);
     require(d.software&&d.reason==R::OverlayCompat&&d.overlayCompat,"software default with an overlay still reports the compatibility rule");
@@ -131,9 +267,126 @@ static void interfaceRendererContracts(){
     }
     std::cout<<"PASS interface renderer: software default, GPU choice, OBS / overlay compatibility and VEYRA_UI_RHI precedence\n";
 }
+void gpuAdapterFilterContracts(){
+    // A virtual display driver (GameViewer / UU remote on the test machine) lists the
+    // RTX 5070 a second time with the same ids and memory; only the real one has engine
+    // counters (563e18a3; 2.2.3 stabilisation P1, B6).
+    using namespace veyra::ui::gpu_adapters;
+    const uint64_t vram=11943ull<<20;
+    const std::vector<Candidate> all{{0x10DE,0x2f04,0x205d1b4c,0x1311D,vram},{0x1002,0x13c0,0x88771043,0x1715E,485ull<<20},{0x10DE,0x2f04,0x205d1b4c,0x25461,vram}};
+    const auto provisional=filter(all,{});
+    require(provisional.size()==3&&provisional[0].id=="10de:2f04:205d1b4c"&&provisional[2].id=="10de:2f04:205d1b4c#1","before counters arrive the list is provisional and keeps ordinal ids");
+    const auto real=filter(all,{0x1311D,0x1715E});
+    require(real.size()==2&&real[0].id=="10de:2f04:205d1b4c"&&real[0].index==0&&real[1].index==1,"the shadow adapter with the same vendor, device and memory is dropped once engine counters are known");
+    const std::vector<Candidate> shadowFirst{all[2],all[1],all[0]};
+    const auto reordered=filter(shadowFirst,{0x1311D,0x1715E});
+    require(reordered.size()==2&&reordered[1].id=="10de:2f04:205d1b4c"&&shadowFirst[reordered[1].index].luid==0x1311D,"the real card keeps its plain id when the shadow enumerates first");
+    const std::vector<Candidate> twins{{0x10DE,0x2f04,1,10,vram},{0x10DE,0x2f04,1,11,vram}};
+    const auto both=filter(twins,{10,11});
+    require(both.size()==2&&both[0].id=="10de:2f04:00000001"&&both[1].id=="10de:2f04:00000001#1","two identical real cards are both listed");
+    require(filter({{0x1234,1,1,7,0}},{}).empty(),"a zero-memory adapter of another vendor is not listed before counters arrive");
+}
+void annexBParameterSetsContracts(){
+    using veyra::sink::extractAnnexBParameterSets;
+    using veyra::sink::containsAnnexBIdr;
+    require(extractAnnexBParameterSets(nullptr,0,false).empty()&&!containsAnnexBIdr(nullptr,0,false),
+            "null buffer returns empty parameter sets and no IDR");
+    const std::vector<uint8_t> tiny{0x00,0x00,0x01};
+    require(extractAnnexBParameterSets(tiny.data(),tiny.size(),false).empty()&&!containsAnnexBIdr(tiny.data(),tiny.size(),false),
+            "start-code-only buffer returns empty and no IDR");
+
+    // H.264 4-byte start codes: SPS (7) + PPS (8) + IDR (5)
+    const std::vector<uint8_t> h264FourByte{
+        0x00,0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x00,0x01, 0x68,0xEE,0x3C,0x80,
+        0x00,0x00,0x00,0x01, 0x65,0x88,0x84
+    };
+    const std::vector<uint8_t> h264Expected{
+        0x00,0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x00,0x01, 0x68,0xEE,0x3C,0x80
+    };
+    require(extractAnnexBParameterSets(h264FourByte.data(),h264FourByte.size(),false)==h264Expected,
+            "H.264 4-byte start codes extract SPS and PPS without IDR slice");
+    require(containsAnnexBIdr(h264FourByte.data(),h264FourByte.size(),false),
+            "H.264 IDR (NAL 5) detected with 4-byte start code");
+
+    // H.264 3-byte start codes + duplicate SPS dedup + non-IDR slice (NAL 1)
+    const std::vector<uint8_t> h264ThreeByte{
+        0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x01, 0x68,0xEE,0x3C,0x80,
+        0x00,0x00,0x01, 0x41,0x9A,0x22
+    };
+    require(extractAnnexBParameterSets(h264ThreeByte.data(),h264ThreeByte.size(),false)==h264Expected,
+            "H.264 3-byte start codes normalize to 4-byte prefixes and dedup identical SPS");
+    require(!containsAnnexBIdr(h264ThreeByte.data(),h264ThreeByte.size(),false),
+            "H.264 non-IDR slice is not reported as IDR");
+    const std::vector<uint8_t> h264ThreeByteIdr{0x00,0x00,0x01,0x65,0x88};
+    require(containsAnnexBIdr(h264ThreeByteIdr.data(),h264ThreeByteIdr.size(),false),
+            "H.264 3-byte start code IDR detected");
+
+    // H.264 missing PPS or SPS returns empty
+    const std::vector<uint8_t> h264NoPps{0x00,0x00,0x00,0x01,0x67,0x64,0x00,0x1F,0x00,0x00,0x00,0x01,0x65,0x88};
+    const std::vector<uint8_t> h264NoSps{0x00,0x00,0x00,0x01,0x68,0xEE,0x3C,0x80,0x00,0x00,0x00,0x01,0x65,0x88};
+    require(extractAnnexBParameterSets(h264NoPps.data(),h264NoPps.size(),false).empty(),
+            "H.264 without PPS returns empty");
+    require(extractAnnexBParameterSets(h264NoSps.data(),h264NoSps.size(),false).empty(),
+            "H.264 without SPS returns empty");
+
+    // HEVC mixed 3-byte & 4-byte start codes: VPS (32) + SPS (33) + PPS (34) + IDR_W_RADL (19)
+    const std::vector<uint8_t> hevcKey{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x01,      0x42,0x01,0x01,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2,
+        0x00,0x00,0x01,      0x26,0x01,0xAF,0x08
+    };
+    const std::vector<uint8_t> hevcExpected{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x00,0x01, 0x42,0x01,0x01,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2
+    };
+    require(extractAnnexBParameterSets(hevcKey.data(),hevcKey.size(),true)==hevcExpected,
+            "HEVC extracts VPS/SPS/PPS with normalized 4-byte start codes");
+    require(containsAnnexBIdr(hevcKey.data(),hevcKey.size(),true),
+            "HEVC IDR_W_RADL (NAL 19) detected");
+
+    // HEVC IDR_N_LP (NAL 20) vs TRAIL_R (NAL 1)
+    const std::vector<uint8_t> hevcIdrNLp{0x00,0x00,0x00,0x01,0x28,0x01,0xAF};
+    const std::vector<uint8_t> hevcTrail{0x00,0x00,0x00,0x01,0x02,0x01,0xD0};
+    require(containsAnnexBIdr(hevcIdrNLp.data(),hevcIdrNLp.size(),true),
+            "HEVC IDR_N_LP (NAL 20) detected");
+    require(!containsAnnexBIdr(hevcTrail.data(),hevcTrail.size(),true),
+            "HEVC non-IDR TRAIL_R is not reported as IDR");
+
+    // HEVC missing VPS, SPS, or PPS returns empty
+    const std::vector<uint8_t> hevcNoVps{
+        0x00,0x00,0x00,0x01, 0x42,0x01,0x01,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2
+    };
+    const std::vector<uint8_t> hevcNoSps{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2
+    };
+    const std::vector<uint8_t> hevcNoPps{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x00,0x01, 0x42,0x01,0x01,0x01
+    };
+    require(extractAnnexBParameterSets(hevcNoVps.data(),hevcNoVps.size(),true).empty(),
+            "HEVC without VPS returns empty");
+    require(extractAnnexBParameterSets(hevcNoSps.data(),hevcNoSps.size(),true).empty(),
+            "HEVC without SPS returns empty");
+    require(extractAnnexBParameterSets(hevcNoPps.data(),hevcNoPps.size(),true).empty(),
+            "HEVC without PPS returns empty");
+    std::cout<<"PASS Annex-B parameter sets: H.264 3/4-byte, HEVC VPS/SPS/PPS, missing-set rejection, IDR detection\n";
+}
+
 int wmain(int argc,wchar_t** argv){try{
     using namespace veyra;
+    annexBParameterSetsContracts();
+    gpuAdapterFilterContracts();
     outputRateContracts();
+    startupFullscreenContracts();
+    if (argc > 1) loginStartupContracts(argv[1]);
     interfaceRendererContracts();
     {
         engine::EnhancementSettings fresh;
@@ -197,6 +450,26 @@ int wmain(int argc,wchar_t** argv){try{
         v.mode=0;v.rotationDegrees=-90;const auto opposite=v.sourceUv(.25f,.25f);require(opposite.first==.75f&&opposite.second==.25f,"opposite display matrix rotates the other way");
         v.rotationDegrees=180;const auto upsideDown=v.sourceUv(.25f,.25f);require(upsideDown.first==.75f&&upsideDown.second==.75f,"upside-down display matrix maps both axes");
         v.rotationDegrees=90;v.displayAspect=.75;require(std::abs(v.aspect(64,32)-.75)<.00001,"already-oriented SAR is not inverted twice");}
+    {
+        engine::PreviewView v;
+        v.mode=engine::PreviewView::kAdaptiveWideMode;
+        require(v.renderedSize(3440,1440,1920,1080)==std::pair{3440.0f,1440.0f},"adaptive view fills a wider display");
+        require(v.renderedSize(1920,1440,1920,1080)==std::pair{1920.0f,1080.0f},"adaptive view contains on a narrower display");
+        const float ratio=v.adaptiveWidthRatio(3440,1440,1920,1080);
+        require(ratio>1.0f&&v.remapWidth(.5f,ratio)==.5f&&std::abs(v.remapWidth(1.0f,ratio)-1.0f)<.00001f,
+                "adaptive width preserves center and endpoints");
+        require(v.remapWidth(.2f,ratio)<.2f&&v.remapWidth(-.1f,ratio)<0.0f,"adaptive width stretches edges without hiding outside coordinates");
+        v.adaptiveZoom=8;
+        for(int angle:{0,90,180,270}){
+            v.rotationDegrees=angle;
+            v.zoom=1;v.centerX=v.centerY=.5f;
+            const auto source=v.sourcePoint(800,640,3440,1440,1920,1080);
+            v.wheel(1,800,640,3440,1440,1920,1080);
+            const auto point=v.displayPoint(source.first,source.second,3440,1440,1920,1080);
+            require(std::abs(point.first-800)<.005f&&std::abs(point.second-640)<.005f,
+                    "adaptive display, mouse and mask transform share the same anchor after zoom and rotation");
+        }
+    }
     ui::UiSessionState state;require(!state.enhanced&&!state.configured.nr&&!state.configured.sr&&state.configured.multiplier==1,"fresh startup effects disabled");state.configured.forceSdrPreview=true;state.enhanced=true;state.configured.nr=true;state.configured.multiplier=4;state.configured.sr=true;state.configured.model.intensity=.37f;state.configured.residual.color=1.4f;
     auto before=state.effective();require(state.mode==ui::Mode::Daily,"startup Daily");state.mode=ui::Mode::Professional;require(state.effective()==before,"mode cannot alter settings");state.enhanced=false;auto bypass=state.effective();require(!bypass.nr&&!bypass.sr&&bypass.multiplier==1,"true full bypass");require(bypass.forceSdrPreview,"master bypass retains SDR display choice");state.enhanced=true;require(state.effective()==before,"restore all settings");
     for(bool input:{false,true})for(bool display:{false,true})for(bool force:{false,true}){engine::EnhancementSettings s;s.forceSdrPreview=force;require(s.useHdrPreview(input,display)==(input&&display&&!force),"HDR output policy");}
@@ -222,12 +495,36 @@ int wmain(int argc,wchar_t** argv){try{
         ui::CapturePreferenceStore store(argv[1]);ui::CapturePreferences p{L"\\\\?\\usb#video-\u91c7\u96c6",L"1920:1080:166833:{SUBTYPE}:RGB32",L"{audio-endpoint}",-3,2};
         require(store.load().videoPath.empty(),"fresh capture preference empty");require(store.save(p),"capture preference atomic save");
         const auto restored=store.load();require(restored.videoPath==p.videoPath&&restored.formatKey==p.formatKey&&restored.audioPath==p.audioPath&&restored.audioMode==p.audioMode&&restored.colorOverride==p.colorOverride,"capture stable identifiers and Unicode round trip");
+        auto elgato=p;
+        elgato.audioMode=0;
+        elgato.audioPath=LR"(@device:cm:{category}\wave:{elgato})";
+        require(store.save(elgato)&&store.load().audioMode==0&&store.load().audioPath==elgato.audioPath,
+                "matched capture audio is saved as the existing stable DirectShow endpoint");
+        elgato.audioMode=source::kCaptureAudioDisabled;
+        elgato.audioPath.clear();
+        require(store.save(elgato)&&store.load().audioMode==source::kCaptureAudioDisabled&&store.load().audioPath.empty(),
+                "an explicitly silent capture choice survives restarting");
         auto virtualSpeaker=p;
         virtualSpeaker.audioMode=source::kCaptureAudioVirtualSpeaker;
         require(store.save(virtualSpeaker),"save explicit virtual speaker audio");
         const auto virtualRestored=store.load();
         require(virtualRestored.audioMode==source::kCaptureAudioVirtualSpeaker&&virtualRestored.audioPath==virtualSpeaker.audioPath,
                 "virtual speaker transport and endpoint survive reopening preferences");
+        auto surround=p;
+        surround.videoPath=L"pci#ven_1461&dev_0054&subsys_57301461";
+        surround.audioMode=source::kCaptureAudioGc573Lpcm;
+        surround.audioPath.clear();
+        require(store.save(surround),"save GC573 HDMI LPCM input");
+        const auto surroundRestored=store.load();
+        require(surroundRestored.audioMode==surround.audioMode&&surroundRestored.videoPath==surround.videoPath&&surroundRestored.audioPath.empty(),
+                "GC573 HDMI LPCM stays selected on the video device after reopening preferences");
+        for (const unsigned channels : {6u,8u}) {
+            surround.audioMode=source::kCaptureAudioFromVideoDevice;
+            surround.audioChannels=channels;
+            require(store.save(surround)&&store.load().audioChannels==channels,"explicit DirectShow PCM layout survives restart");
+        }
+        surround.audioMode=source::kCaptureAudioWasapi;
+        require(!store.save(surround),"shared WASAPI layout follows its Windows mix format");
         for(uint32_t connection:{1u,2u}){
             auto native=p;native.videoPath=source::decklink::inputConnectionPath(L"decklink-native:p:0000000000000123:0",connection);native.formatKey=L"decklink:auto";
             require(store.save(native),"save BMD explicit connection using existing preference format");
@@ -251,7 +548,7 @@ int wmain(int argc,wchar_t** argv){try{
         for(int version:{1,2}){
             std::wstring legacy=L"VEYRA_CAPTURE "+std::to_wstring(version)+L"\n\"video\" \"format\" -1 \"\" 0"+(version==2?L" 1":L"")+L"\n";
             {std::ofstream file(std::filesystem::path(argv[1])/"capture-preferences.v1",std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(legacy.data()),std::streamsize(legacy.size()*sizeof(wchar_t)));}
-            const auto old=store.load();require(old.videoPath==L"video"&&old.requestedFps==0&&old.formatHintDismissed==(version==2),"old capture preferences migrate without changing device rate");
+            const auto old=store.load();require(old.videoPath==L"video"&&old.requestedFps==0&&!old.audioChannels&&old.formatHintDismissed==(version==2),"old capture preferences migrate as automatic PCM");
         }
     }
     {

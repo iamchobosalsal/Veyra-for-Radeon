@@ -2,17 +2,27 @@
 
 **Radeon 환경에 맞춰 화질 처리·안정성·실행 구성을 추가 최적화한 Veyra 기반 비공식 포크입니다.**
 
-**원본 Veyra도 AMD/Radeon을 지원하며, [AMD용 설치 파일과 포터블 ZIP](https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.1)을 제공합니다.** 이 수정판은 원본의 Radeon 지원을 기반으로 NR 다중 레이어 처리와 NR·HDR·프레임 생성의 연동을 조정하고, Radeon용 실행 구성과 로컬 모델 연결을 정리한 버전입니다. 다중 레이어 NR 등 원본에 있던 기능의 기반과 기여는 원본 프로젝트에 있습니다.
+**원본 Veyra도 AMD/Radeon을 지원하며, [AMD용 설치 파일과 포터블 ZIP](https://github.com/Likely7/Veyra-NRVideo/releases/tag/v2.2.5)을 제공합니다.** 이 수정판은 원본의 Radeon 지원을 기반으로 NR 다중 레이어 처리와 NR·HDR·프레임 생성의 연동을 조정하고, Radeon용 실행 구성과 로컬 모델 연결을 정리한 버전입니다. 다중 레이어 NR 등 원본에 있던 기능의 기반과 기여는 원본 프로젝트에 있습니다.
 
 원본 Veyra 프로젝트의 공식 배포판이 아니며, AMD 또는 NVIDIA의 공식 제품도 아닙니다.
 
-이번 버전은 **1.0.4 · Radeon**입니다. Windows x64용 실험 버전이며, [Releases](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases)에서 프로그램과 대응 소스를 제공합니다.
+이번 버전은 **1.0.5 · Radeon**입니다. Windows x64용 실험 버전이며, [Releases](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases)에서 프로그램과 대응 소스를 제공합니다.
 
-[**프로그램 ZIP 다운로드 · Windows x64**](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.4/Veyra-Radeon-1.0.4-AMD-win64-portable.zip) · [릴리스 설명 및 소스](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/tag/v1.0.4)
+[**프로그램 ZIP 다운로드 · Windows x64**](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.5/Veyra-Radeon-1.0.5-AMD-win64-portable.zip) · [릴리스 설명 및 소스](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/tag/v1.0.5)
 
 실행하려면 위 프로그램 ZIP을 받으세요. 저장소의 **Code → Download ZIP**과 `corresponding-source.zip`은 개발용 소스입니다.
 
-[사진으로 따라 하는 한국어 매뉴얼 (HTML)](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.4/Veyra-Radeon-Guide.ko.html)을 내려받아 브라우저에서 열면 설치, 캡처 카드 연결, NR 레이어와 프레임 생성 설정을 화면별로 따라갈 수 있습니다.
+[사진으로 따라 하는 한국어 매뉴얼 (HTML)](https://github.com/iamchobosalsal/Veyra-for-Radeon/releases/download/v1.0.5/Veyra-Radeon-Guide.ko.html)을 내려받아 브라우저에서 열면 설치, 캡처 카드 연결, NR 레이어와 프레임 생성 설정을 화면별로 따라갈 수 있습니다.
+
+### 2026-12-12 · 1.0.5 변경 사항
+
+- Veyra 2.2.5 기반으로 Radeon NR과 캡처 미리보기를 통합했습니다. 앱에는 <code>2.2.5-radeon</code>으로 표시됩니다.
+- SDR에서 같은 크기의 Small 레이어 3개를 기본 스타일로 사용할 때 마지막 단계의 보정을 조정했습니다. 네 번째 모델을 실행하는 비용을 들이지 않고 4단의 명암에 더 가깝게 표현합니다. 4단은 기존 처리 방식을 유지합니다.
+- 어두운 부분의 윤곽을 보존하고 피부와 차체에 얼룩이 두드러지는 현상을 줄였습니다. Radeon AI PRO R9700의 NR 장치 선택도 수정했습니다.
+
+**검증한 설정**은 SDR, NR Small 1080p 3개, 기본 스타일, 강도 1.00, 출력 안정화 80%입니다. 각 레이어의 개별 보호·교정·미세 조정 기능은 꺼 두세요. 3단 보정은 조건이 맞으면 자동으로 적용됩니다. 4단 또는 사용자 지정 효과를 쓰는 경우 이 추가 보정이 작동하지 않을 수 있습니다.
+
+[검증 조건과 3단·4단 비교](docs/radeon/RELEASE_1.0.5_VALIDATION.md)
 
 ### 2026-12-03 · 1.0.4 변경 사항
 
@@ -105,12 +115,12 @@ Radeon용 새 버전은 위 Releases에서 확인하고 **별도 폴더에 설�
 
 원본 업데이트는 변경 내용을 병합하고 Radeon에서 검증한 뒤 별도 릴리스로 제공합니다. 아직 나오지 않은 원본 버전과의 호환성까지 자동 보장하는 구조는 아닙니다.
 
-- 프로그램: `versions/1.0.4/`
+- 프로그램: `versions/1.0.5/`
 - 설정: `runtime_local/user-data-2.0.0/`
-- 동봉 NR 모델: `versions/1.0.4/runtime/amd-nr/assets/`
+- 동봉 NR 모델: `versions/1.0.5/runtime/amd-nr/assets/`
 - 선택한 모델 폴더 위치: `runtime_local/radeon/nr-assets-path.txt` (개인 로컬 파일, 배포본 제외)
 
-Radeon 릴리스 태그는 `v1.0.4`입니다. 압축을 새 폴더에 풀고 최상위의 **Veyra.exe**를 실행하세요.
+Radeon 릴리스 태그는 `v1.0.5`입니다. 압축을 새 폴더에 풀고 최상위의 **Veyra.exe**를 실행하세요.
 
 이전 버전의 측정값도 확인할 수 있습니다. [1.0.1 검증 기록](docs/radeon/RELEASE_1.0.1_VALIDATION.md) · [1.0.0 검증 기록](docs/radeon/RELEASE_1.0.0_VALIDATION.md)
 

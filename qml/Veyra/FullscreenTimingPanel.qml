@@ -37,15 +37,37 @@ Rectangle {
                     onClicked: panel.expanded = !panel.expanded
                 }
                 VButton {
-                    text: qsTr("%1 关闭").arg(veyra.gameMode ? veyra.shortcuts.gamePanel : "Home")
+                    text: qsTr("%1 关闭").arg("Home")
                     onClicked: panel.closeRequested()
                 }
             }
-            Text {
-                text: veyra.submitFpsLabel + " " + (veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) + " FPS" : "—")
-                color: Theme.t1
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.fsSmall
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: veyra.submitFpsLabel + " " + (veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) : "—")
+                    color: Theme.t2
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fsSmall
+                }
+                Text {
+                    text: qsTr("上屏") + " " + (veyra.scanoutFpsKnown ? veyra.scanoutFps.toFixed(1) : "—")
+                    color: veyra.scanoutFpsKnown ? Theme.ok : Theme.t2
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fsSmall
+                    HoverHandler { id: panelScanoutHover }
+                    ToolTip.visible: panelScanoutHover.hovered && veyra.scanoutFpsHint.length > 0
+                    ToolTip.text: veyra.scanoutFpsHint
+                }
+                Text {
+                    text: qsTr("1% low") + " " + (veyra.scanoutLowFpsKnown ? veyra.scanoutLowFps.toFixed(1) : "—")
+                    color: Theme.t1
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fsSmall
+                    HoverHandler { id: panelLowHover }
+                    ToolTip.visible: panelLowHover.hovered && veyra.scanoutLowFpsHint.length > 0
+                    ToolTip.text: veyra.scanoutLowFpsHint
+                }
             }
             ProPerfOrbs {
                 Layout.alignment: Qt.AlignHCenter
